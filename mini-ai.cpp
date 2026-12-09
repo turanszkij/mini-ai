@@ -167,8 +167,93 @@ enum class VIDEO_MODEL
 	WAN_2_2,
 	LTX_2_3,
 	MINIMAX_H3,
+	MINIMAX_H3_SMALL,
 };
 static VIDEO_MODEL video_model = VIDEO_MODEL::WAN_2_2;
+
+struct GpuDevice
+{
+	std::string name;     // ggml backend device name, e.g. "Vulkan0"
+	std::wstring display; // UI label, e.g. L"Vulkan0 — AMD Radeon RX 6650 XT"
+};
+static std::vector<GpuDevice> gpu_devices;
+static bool gpu_devices_enumerated = false;
+static std::string selected_gpu_device; // empty = Auto
+
+void enumerate_gpu_devices()
+{
+	if (gpu_devices_enumerated || is_generating.load())
+		return;
+	gpu_devices_enumerated = true;
+	gpu_devices.clear();
+
+	wchar_t dll_dir[MAX_PATH] = {};
+	_snwprintf(dll_dir, MAX_PATH, L"%s/lib/stable-diffusion", originalWorkingDir);
+	SetDllDirectory(dll_dir);
+
+	HMODULE stable_diffusion = LoadLibrary(L"stable-diffusion.dll");
+	HMODULE ggml = LoadLibrary(L"ggml.dll");
+	if (stable_diffusion && ggml)
+	{
+		using PFN_sd_list_devices = decltype(&sd_list_devices);
+		using PFN_ggml_backend_load_all_from_path = decltype(&ggml_backend_load_all_from_path);
+		using PFN_ggml_backend_reg_count = decltype(&ggml_backend_reg_count);
+		using PFN_ggml_backend_reg_get = decltype(&ggml_backend_reg_get);
+		using PFN_ggml_backend_unload = decltype(&ggml_backend_unload);
+
+		auto fn_list = (PFN_sd_list_devices)GetProcAddress(stable_diffusion, "sd_list_devices");
+		auto fn_load_all = (PFN_ggml_backend_load_all_from_path)GetProcAddress(ggml, "ggml_backend_load_all_from_path");
+		auto fn_reg_count = (PFN_ggml_backend_reg_count)GetProcAddress(ggml, "ggml_backend_reg_count");
+		auto fn_reg_get = (PFN_ggml_backend_reg_get)GetProcAddress(ggml, "ggml_backend_reg_get");
+		auto fn_unload = (PFN_ggml_backend_unload)GetProcAddress(ggml, "ggml_backend_unload");
+
+		if (fn_list && fn_load_all)
+		{
+			char u8_dll_dir[MAX_PATH] = {};
+			WideCharToMultiByte(CP_UTF8, 0, dll_dir, -1, u8_dll_dir, MAX_PATH, nullptr, nullptr);
+			fn_load_all(u8_dll_dir);
+
+			size_t needed = fn_list(nullptr, 0);
+			if (needed > 0)
+			{
+				std::string buf(needed + 1, '\0');
+				fn_list(buf.data(), buf.size());
+				std::istringstream iss(buf.c_str());
+				std::string line;
+				while (std::getline(iss, line))
+				{
+					while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == '\0' || line.back() == ' '))
+						line.pop_back();
+					if (line.empty()) continue;
+					size_t tab = line.find('\t');
+					std::string name = (tab != std::string::npos) ? line.substr(0, tab) : line;
+					std::string desc = (tab != std::string::npos) ? line.substr(tab + 1) : "";
+					if (name.empty() || _stricmp(name.c_str(), "CPU") == 0)
+						continue;
+					std::string label = desc.empty() ? name : (name + " - " + desc);
+					int cnt = MultiByteToWideChar(CP_UTF8, 0, label.c_str(), -1, nullptr, 0);
+					std::wstring wlabel(cnt > 1 ? cnt - 1 : 0, L'\0');
+					if (cnt > 1)
+						MultiByteToWideChar(CP_UTF8, 0, label.c_str(), -1, wlabel.data(), cnt);
+					gpu_devices.push_back({ name, wlabel });
+				}
+			}
+
+			if (fn_reg_count && fn_reg_get && fn_unload)
+			{
+				while (true)
+				{
+					size_t n = fn_reg_count();
+					if (n == 0) break;
+					ggml_backend_reg_t reg = fn_reg_get(n - 1);
+					if (reg) fn_unload(reg);
+				}
+			}
+		}
+	}
+	if (stable_diffusion) FreeLibrary(stable_diffusion);
+	if (ggml) FreeLibrary(ggml);
+}
 
 struct ReferenceImage 
 {
@@ -422,6 +507,10 @@ bool load_video_file(const wchar_t* path, bool fit_window = true)
 		for (const wchar_t* p = path; *p; ++p)
 		{
 			if (*p == L'\\') url += L'/';
+			else if (*p == L' ') url += L"%20";
+			else if (*p == L'%') url += L"%25";
+			else if (*p == L'#') url += L"%23";
+			else if (*p == L'?') url += L"%3F";
 			else url += *p;
 		}
 	}
@@ -1059,12 +1148,27 @@ void load_image()
 	ofn.hwndOwner = window;
 	ofn.lpstrFile = szFile;
 	ofn.nMaxFile = sizeof(szFile) / sizeof(szFile[0]);
-	ofn.lpstrFilter = L"Images\0*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.heic;*.heif\0All Files\0*.*\0";
+	ofn.lpstrFilter = L"Images & Videos\0*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.heic;*.heif;*.mp4;*.avi;*.mkv;*.mov;*.webm;*.wmv;*.m4v\0Images\0*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.heic;*.heif\0Videos\0*.mp4;*.avi;*.mkv;*.mov;*.webm;*.wmv;*.m4v\0All Files\0*.*\0";
 	ofn.nFilterIndex = 1;
 	ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
 
 	if (GetOpenFileName(&ofn))
 	{
+		if (is_video_extension(szFile))
+		{
+			push_history(rgba, w, h, false, 0, szFile);
+			size_t pathChars = wcslen(szFile) + 1;
+			wchar_t* pathCopy = (wchar_t*)malloc(pathChars * sizeof(wchar_t));
+			if (pathCopy)
+			{
+				wcscpy_s(pathCopy, pathChars, szFile);
+				PostMessage(window, WM_APP + 1, 0, (LPARAM)pathCopy);
+			}
+			SetForegroundWindow(window);
+			redraw();
+			return;
+		}
+
 		char filename[MAX_PATH] = {};
 		WideCharToMultiByte(CP_UTF8, 0, szFile, -1, filename, MAX_PATH, nullptr, nullptr);
 
@@ -1522,15 +1626,23 @@ void generation()
 		std::string negative_prompt = "ugly, deformed, bad anatomy, extra limbs, poorly drawn hands, missing fingers, blurry, low quality, worst quality, text, watermark, signature, jpeg artifacts";
 		wchar_t negative_prompt_path[MAX_PATH] = {};
 		_snwprintf(negative_prompt_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/negative_prompt.txt");
-		std::ifstream negative_prompt_file(negative_prompt_path);
+		std::ifstream negative_prompt_file(negative_prompt_path, std::ios::binary);
 		if (negative_prompt_file.is_open())
 		{
-			negative_prompt_file >> negative_prompt;
+			std::ostringstream oss;
+			oss << negative_prompt_file.rdbuf();
+			std::string loaded = oss.str();
+			while (!loaded.empty() && (loaded.back() == '\r' || loaded.back() == '\n'))
+				loaded.pop_back();
+			negative_prompt = loaded;
 			negative_prompt_file.close();
 		}
 
 		static auto EnsureModelExists = [](const wchar_t* url, const wchar_t* fileName) {
-			if (std::filesystem::exists(fileName))
+			if (cancel_request.load())
+				return;
+			std::error_code ec;
+			if (std::filesystem::exists(fileName, ec))
 				return;
 			current_download = fileName;
 			size_t found = current_download.find_last_of(L"/\\");
@@ -1564,40 +1676,52 @@ void generation()
 						{
 							if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(hRequest, NULL))
 							{
-								UINT64 dwSize = 0;
+								DWORD statusCode = 0;
+								DWORD statusLen = sizeof(statusCode);
+								WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusLen, WINHTTP_NO_HEADER_INDEX);
+								if (statusCode >= 200 && statusCode < 300)
 								{
-									wchar_t sizeStr[64] = {};
-									DWORD sizeStrLen = sizeof(sizeStr);
-									if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, sizeStr, &sizeStrLen, WINHTTP_NO_HEADER_INDEX))
+									UINT64 dwSize = 0;
 									{
-										dwSize = _wcstoui64(sizeStr, nullptr, 10);
+										wchar_t sizeStr[64] = {};
+										DWORD sizeStrLen = sizeof(sizeStr);
+										if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, sizeStr, &sizeStrLen, WINHTTP_NO_HEADER_INDEX))
+										{
+											dwSize = _wcstoui64(sizeStr, nullptr, 10);
+										}
 									}
-								}
-								std::ofstream outFile(tempFileName, std::ios::binary);
-								std::vector<char> buffer(64 * 1024);
-								DWORD bytesRead = 0;
-								UINT64 totalRead = 0;
-								int last_progress = -1;
-								int last_completed_MB = -1;
-								download_total_MB = int(dwSize / (1024ull * 1024ull));
-								download_completed_MB = 0;
-								while (WinHttpReadData(hRequest, buffer.data(), (DWORD)buffer.size(), &bytesRead) && bytesRead > 0)
-								{
-									outFile.write(buffer.data(), bytesRead);
-									totalRead += bytesRead;
+									std::ofstream outFile(tempFileName, std::ios::binary);
+									std::vector<char> buffer(64 * 1024);
+									DWORD bytesRead = 0;
+									UINT64 totalRead = 0;
+									int last_progress = -1;
+									int last_completed_MB = -1;
+									download_total_MB = int(dwSize / (1024ull * 1024ull));
+									download_completed_MB = 0;
+									while (!cancel_request.load() && WinHttpReadData(hRequest, buffer.data(), (DWORD)buffer.size(), &bytesRead) && bytesRead > 0)
+									{
+										outFile.write(buffer.data(), bytesRead);
+										totalRead += bytesRead;
 
-									download_completed_MB = int(totalRead / (1024ull * 1024ull));
-									int current_progress = (dwSize > 0) ? int((double)totalRead / (double)dwSize * 100) : 0;
-									if (current_progress != last_progress || download_completed_MB != last_completed_MB)
-									{
-										progress = current_progress;
-										last_progress = current_progress;
-										last_completed_MB = download_completed_MB;
-										InvalidateRect(window, NULL, FALSE);
+										download_completed_MB = int(totalRead / (1024ull * 1024ull));
+										int current_progress = (dwSize > 0) ? int((double)totalRead / (double)dwSize * 100) : 0;
+										if (current_progress != last_progress || download_completed_MB != last_completed_MB)
+										{
+											progress = current_progress;
+											last_progress = current_progress;
+											last_completed_MB = download_completed_MB;
+											InvalidateRect(window, NULL, FALSE);
+										}
 									}
+									outFile.close();
+									success = (!cancel_request.load() && bytesRead == 0);
 								}
-								outFile.close();
-								success = (bytesRead == 0);
+								else
+								{
+									wchar_t errMsg[256] = {};
+									_snwprintf(errMsg, ARRAYSIZE(errMsg), L"Download failed (HTTP %lu) for:\n%s", statusCode, current_download.c_str());
+									MessageBox(window, errMsg, L"Download Error", MB_OK | MB_ICONERROR);
+								}
 							}
 							else
 							{
@@ -1611,10 +1735,10 @@ void generation()
 				}
 			}
 			if (success) {
-				std::filesystem::rename(tempFileName, fileName);
+				std::filesystem::rename(tempFileName, fileName, ec);
 			}
 			else {
-				std::filesystem::remove(tempFileName); // clean up partial file
+				std::filesystem::remove(tempFileName, ec); // clean up partial file
 			}
 			current_download.clear();
 			progress = 0;
@@ -1640,9 +1764,14 @@ void generation()
 				dstRGB[i * 3 + 2] = srcRGBA[i * 4 + 2];
 			}
 		};
-		static auto rgba2ref = [](const unsigned char* rgba, int in_w, int in_h) {
-			sd_image_t ref = {};
-			ref.channel = 4;
+		struct RefImageRGB
+		{
+			uint32_t width = 0;
+			uint32_t height = 0;
+			unsigned char* data = nullptr; // RGB (3 channels)
+		};
+		static auto rgba2ref = [](const unsigned char* src_rgba, int in_w, int in_h) {
+			RefImageRGB ref = {};
 			ref.width = (uint32_t)in_w;
 			ref.height = (uint32_t)in_h;
 			if (in_w > w2 || in_h > h2)
@@ -1664,7 +1793,16 @@ void generation()
 					if (ref.width < 1) ref.width = 1;
 				}
 			}
-			ref.data = stbir_resize_uint8_srgb(rgba, in_w, in_h, 0, (unsigned char*)malloc((size_t)ref.width * ref.height * 4), ref.width, ref.height, 0, STBIR_RGBA);
+			unsigned char* resized_rgba = stbir_resize_uint8_srgb(src_rgba, in_w, in_h, 0, (unsigned char*)malloc((size_t)ref.width * ref.height * 4), ref.width, ref.height, 0, STBIR_RGBA);
+			if (resized_rgba)
+			{
+				ref.data = (unsigned char*)malloc((size_t)ref.width * ref.height * 3);
+				if (ref.data)
+				{
+					rgba2rgb(resized_rgba, ref.data, (int)ref.width, (int)ref.height);
+				}
+				free(resized_rgba);
+			}
 			return ref;
 		};
 
@@ -1810,6 +1948,21 @@ void generation()
 			llama_model_params model_params = llama_model_default_params();
 			model_params.n_gpu_layers = (is_cpu || is_text_encode_cpu) ? 0 : -1;
 			model_params.progress_callback = my_llama_progress_callback;
+			ggml_backend_dev_t llama_devs[2] = { nullptr, nullptr };
+			if (!selected_gpu_device.empty() && !is_cpu && !is_text_encode_cpu)
+			{
+				using PFN_ggml_backend_dev_by_name = decltype(&ggml_backend_dev_by_name);
+				auto fn_dev_by_name = (PFN_ggml_backend_dev_by_name)GetProcAddress(ggml, "ggml_backend_dev_by_name");
+				if (fn_dev_by_name)
+				{
+					ggml_backend_dev_t dev = fn_dev_by_name(selected_gpu_device.c_str());
+					if (dev)
+					{
+						llama_devs[0] = dev;
+						model_params.devices = llama_devs;
+					}
+				}
+			}
 
 			llama_context_params ctx_params = llama_context_default_params();
 			ctx_params.n_ctx = 8192;
@@ -2136,18 +2289,34 @@ void generation()
 				return;
 			}
 
-			LINK_DLL_FUNCTION(sd_ctx_params_init, stable_diffusion);
-			LINK_DLL_FUNCTION(new_sd_ctx, stable_diffusion);
-			LINK_DLL_FUNCTION(sd_img_gen_params_init, stable_diffusion);
-			LINK_DLL_FUNCTION(sd_vid_gen_params_init, stable_diffusion);
-			LINK_DLL_FUNCTION(generate_image, stable_diffusion);
-			LINK_DLL_FUNCTION(generate_video, stable_diffusion);
-			LINK_DLL_FUNCTION(sd_sample_params_init, stable_diffusion);
-			LINK_DLL_FUNCTION(sd_hires_params_init, stable_diffusion);
-			LINK_DLL_FUNCTION(free_sd_ctx, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_ctx_opt_create, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_img_gen_opt_create, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_vid_gen_opt_create, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_opt_free, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_opt_set_bool, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_opt_set_int, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_opt_set_float, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_opt_set_string, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_opt_set_tensor, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_opt_set_tensors, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_opt_set_floats, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_tensor_create, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_tensor_free, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_tensor_rank, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_tensor_dim, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_tensor_data, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_ctx_create, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_ctx_free, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_generate_image, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_generate_video, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_result_get_image_count, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_result_get_image, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_result_get_audio, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_result_get_fps, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_result_free, stable_diffusion);
 			LINK_DLL_FUNCTION(sd_set_log_callback, stable_diffusion);
-			LINK_DLL_FUNCTION(sd_set_progress_callback, stable_diffusion);
-			LINK_DLL_FUNCTION(sd_set_preview_callback, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_ctx_set_progress_callback, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_get_last_error, stable_diffusion);
 			sd_cancel_generation = (PFN_sd_cancel_generation)GetProcAddress(stable_diffusion, "sd_cancel_generation");
 
 			LINK_DLL_FUNCTION(ggml_backend_load_all, ggml);
@@ -2157,51 +2326,81 @@ void generation()
 			LINK_DLL_FUNCTION(ggml_backend_reg_count, ggml);
 			LINK_DLL_FUNCTION(ggml_backend_reg_get, ggml);
 
-			sd_ctx_params_t sd_params;
-			sd_ctx_params_init(&sd_params);
-
 			char u8_dll_dir[MAX_PATH];
 			WideCharToMultiByte(CP_UTF8, 0, dll_dir, -1, u8_dll_dir, MAX_PATH, nullptr, nullptr);
 			ggml_backend_load_all_from_path(u8_dll_dir);
 
 			static auto sd_log = [](enum sd_log_level_t level, const char* text, void* data) {
-				if (level == SD_LOG_DEBUG)
+				if (!text || level == SD_LOG_DEBUG || level == SD_LOG_VERBOSE)
 					return;
 				if (level == SD_LOG_ERROR)
 				{
 					progress_errors += text;
-					InvalidateRect(window, NULL, TRUE);
+					if (window) InvalidateRect(window, NULL, FALSE);
 				}
 				int cnt = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
-				std::wstring wstr(cnt, 0);
-				MultiByteToWideChar(CP_UTF8, 0, text, -1, wstr.data(), cnt);
-				OutputDebugString(wstr.c_str());
-			};
-			static auto sd_callback = [](int step, int steps, float time, void* data) {
-				progress = int(float(step) / float(steps) * 100);
-				redraw();
-			};
-			static auto sd_preview = [](int step, int frame_count, sd_image_t* frames, bool is_noisy, void* data) {
-				if (frame_count == 0)
-					return;
-				sd_image_t* image = &frames[frame_count - 1];
-				EnterCriticalSection(&image_cs);
-				w = image->width;
-				h = image->height;
-				if (rgba)
+				if (cnt > 0)
 				{
-					free(rgba);
-					rgba = nullptr;
+					std::wstring wstr(cnt, 0);
+					MultiByteToWideChar(CP_UTF8, 0, text, -1, wstr.data(), cnt);
+					OutputDebugString(wstr.c_str());
 				}
-				rgba = (unsigned char*)malloc(w * h * 4);
-				rgb2rgba(image->data, rgba, w, h);
-				LeaveCriticalSection(&image_cs);
-				redraw();
+			};
+			struct SDProgressCtx {
+				PFN_sd_tensor_rank tensor_rank;
+				PFN_sd_tensor_dim tensor_dim;
+				PFN_sd_tensor_data tensor_data;
+			};
+			SDProgressCtx prog_ctx = { sd_tensor_rank, sd_tensor_dim, sd_tensor_data };
+			static auto sd_progress_cb = [](const sd_generation_progress_t* p, void* data) {
+				if (!p)
+					return;
+				if (p->total > 0)
+				{
+					int new_progress = int(float(p->completed) / float(p->total) * 100);
+					if (new_progress != progress)
+					{
+						progress = new_progress;
+						if (window) InvalidateRect(window, NULL, FALSE);
+					}
+				}
+				if (p->stage && strcmp(p->stage, "sampling") == 0 && p->stage_data != nullptr && data != nullptr)
+				{
+					const SDProgressCtx* pctx = (const SDProgressCtx*)data;
+					const sd_sampling_progress_t* sp = (const sd_sampling_progress_t*)p->stage_data;
+					if (sp->denoised.frame_count > 0 && sp->denoised.frames != nullptr)
+					{
+						const sd_tensor_t* frame = sp->denoised.frames[sp->denoised.frame_count - 1];
+						if (frame != nullptr && pctx->tensor_rank(frame) >= 3)
+						{
+							const int64_t fc = pctx->tensor_dim(frame, 0);
+							const int64_t fw = pctx->tensor_dim(frame, 1);
+							const int64_t fh = pctx->tensor_dim(frame, 2);
+							const uint8_t* fdata = (const uint8_t*)pctx->tensor_data(frame);
+							if (fdata && fc == 3 && fw > 0 && fh > 0)
+							{
+								EnterCriticalSection(&image_cs);
+								w = (int)fw;
+								h = (int)fh;
+								if (rgba)
+								{
+									free(rgba);
+									rgba = nullptr;
+								}
+								rgba = (unsigned char*)malloc((size_t)w * h * 4);
+								if (rgba)
+								{
+									rgb2rgba(fdata, rgba, w, h);
+								}
+								LeaveCriticalSection(&image_cs);
+								if (window) PostMessage(window, WM_APP + 4, 0, 0);
+							}
+						}
+					}
+				}
 			};
 
-			sd_set_log_callback(sd_log, nullptr);
-			sd_set_progress_callback(sd_callback, nullptr);
-			sd_set_preview_callback(sd_preview, PREVIEW_PROJ, 2, true, false, nullptr);
+			sd_set_log_callback(sd_log, nullptr, true);
 
 			wchar_t vae_path[MAX_PATH] = {};
 			wchar_t audio_vae_path[MAX_PATH] = {};
@@ -2246,7 +2445,7 @@ void generation()
 				}
 				else if (video_model == VIDEO_MODEL::MINIMAX_H3)
 				{
-					// Minimax H3
+					// Minimax H3 (original 33B Q4_K_M + Qwen3-VL-32B Q4_K_M)
 					_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_video_vae_fp16.safetensors");
 					_snwprintf(audio_vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_audio_vae_fp32.safetensors");
 					_snwprintf(text_encoder_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/qwen3vl_32b_minimax_h3-Q4_K_M.gguf");
@@ -2263,6 +2462,35 @@ void generation()
 					{
 						_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_ref2va_pruned-Q4_K_M.gguf");
 						EnsureModelExists(L"https://huggingface.co/leejet/MiniMax-H3-GGUF/resolve/main/minimax_h3_ref2va_pruned-Q4_K_M.gguf?download=true", diffusion_model_path);
+					}
+				}
+				else if (video_model == VIDEO_MODEL::MINIMAX_H3_SMALL)
+				{
+					// Minimax H3 small (HyperFlow H3 Flash 14B 8-step distilled + Abliterated Qwen3-VL-4B ClipProj v3.1 + Sol-H3-VAE INT8 for 8GB GPU)
+					_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_sol_vae_int8_convrot.safetensors");
+					_snwprintf(audio_vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_audio_vae_fp32.safetensors");
+					_snwprintf(text_encoder_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Huihui-Qwen3-VL-4B-Instruct-abliterated-Q4_K_M.gguf");
+					_snwprintf(embeddings_connectors_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/mmh3-4b-ClipProj-v3.1-mlp.safetensors");
+
+					EnsureModelExists(L"https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_sol_vae_int8_convrot.safetensors?download=true", vae_path);
+					EnsureModelExists(L"https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors?download=true", audio_vae_path);
+					EnsureModelExists(L"https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/Huihui-Qwen3-VL-4B-Instruct-abliterated-Q4_K_M.gguf?download=true", text_encoder_path);
+					EnsureModelExists(L"https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3/resolve/main/mmh3-4b-ClipProj-v3.1-mlp.safetensors?download=true", embeddings_connectors_path);
+					if (has_image)
+					{
+						// Both I2V (init_image) and Ref2VA (ref_images) feed image frames through the Qwen3-VL vision tower
+						_snwprintf(llm_vision_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/mmproj-Huihui-Qwen3-VL-4B-abliterated-F16.gguf");
+						EnsureModelExists(L"https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/mmproj-F16.gguf?download=true", llm_vision_model_path);
+					}
+					if (reference_images.empty())
+					{
+						_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_fl2va_hyperflow_flash_14b-Q3_K_M.gguf");
+						EnsureModelExists(L"https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash/resolve/main/fl2va_gguf/minimax_h3_fl2va_hyperflow_flash_14b-Q3_K_M.gguf?download=true", diffusion_model_path);
+					}
+					else
+					{
+						_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_ref2va_hyperflow_flash_14b-Q3_K_M.gguf");
+						EnsureModelExists(L"https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash/resolve/main/ref2va_gguf/minimax_h3_ref2va_hyperflow_flash_14b-Q3_K_M.gguf?download=true", diffusion_model_path);
 					}
 				}
 			}
@@ -2383,107 +2611,129 @@ void generation()
 			WideCharToMultiByte(CP_UTF8, 0, clip_g_model_path, -1, u8_clip_g_model_path, MAX_PATH, nullptr, nullptr);
 			WideCharToMultiByte(CP_UTF8, 0, embeddings_connectors_path, -1, u8_embeddings_connectors_path, MAX_PATH, nullptr, nullptr);
 
-			sd_params.vae_path = u8_vae_path;
-			sd_params.audio_vae_path = u8_audio_vae_path;
-			sd_params.llm_path = u8_text_encoder_path;
-			sd_params.t5xxl_path = u8_t5xxl_path;
-			sd_params.diffusion_model_path = u8_diffusion_model_path;
-			sd_params.llm_vision_path = u8_llm_vision_model_path;
-			sd_params.clip_vision_path = u8_clip_vision_model_path;
-			sd_params.clip_l_path = u8_clip_l_model_path;
-			sd_params.clip_g_path = u8_clip_g_model_path;
-			sd_params.embeddings_connectors_path = u8_embeddings_connectors_path;
-			sd_params.wtype = SD_TYPE_COUNT;
-			sd_params.n_threads = -1;
-			sd_params.rng_type = STD_DEFAULT_RNG;
-			sd_params.vae_conv_direct = true;
-			//sd_params.flash_attn = true;
+			sd_ctx_opt_t* ctx_opt = sd_ctx_opt_create();
+			if (u8_vae_path[0]) sd_opt_set_string(ctx_opt, "vae_path", u8_vae_path);
+			if (u8_audio_vae_path[0]) sd_opt_set_string(ctx_opt, "audio_vae_path", u8_audio_vae_path);
+			if (u8_text_encoder_path[0]) sd_opt_set_string(ctx_opt, "llm_path", u8_text_encoder_path);
+			if (u8_t5xxl_path[0]) sd_opt_set_string(ctx_opt, "t5xxl_path", u8_t5xxl_path);
+			if (u8_diffusion_model_path[0]) sd_opt_set_string(ctx_opt, "diffusion_model_path", u8_diffusion_model_path);
+			if (u8_llm_vision_model_path[0]) sd_opt_set_string(ctx_opt, "llm_vision_path", u8_llm_vision_model_path);
+			if (u8_clip_vision_model_path[0]) sd_opt_set_string(ctx_opt, "clip_vision_path", u8_clip_vision_model_path);
+			if (u8_clip_l_model_path[0]) sd_opt_set_string(ctx_opt, "clip_l_path", u8_clip_l_model_path);
+			if (u8_clip_g_model_path[0]) sd_opt_set_string(ctx_opt, "clip_g_path", u8_clip_g_model_path);
+			if (u8_embeddings_connectors_path[0]) sd_opt_set_string(ctx_opt, "embeddings_connectors_path", u8_embeddings_connectors_path);
+			sd_opt_set_string(ctx_opt, "wtype", "auto");
+			sd_opt_set_int(ctx_opt, "n_threads", -1);
+			sd_opt_set_string(ctx_opt, "rng_type", "std_default");
+			sd_opt_set_bool(ctx_opt, "vae_conv_direct", true);
+			sd_opt_set_bool(ctx_opt, "diffusion_flash_attn", true);
+			sd_opt_set_bool(ctx_opt, "run_once", true);
 
-			if (mode == MODE::VIDEO)
+			const bool is_minimax_video = (mode == MODE::VIDEO && (video_model == VIDEO_MODEL::MINIMAX_H3 || video_model == VIDEO_MODEL::MINIMAX_H3_SMALL));
+			if (is_minimax_video)
 			{
-				sd_params.prediction = FLOW_PRED;
+				// Low-VRAM & TDR-safe optimizations for MiniMax H3 (smaller attention dispatches + segmented compute)
+				sd_opt_set_string(ctx_opt, "model_args", "minimax_h3_attn_chunk_budget=0.05");
+				if (!is_cpu)
+				{
+					sd_opt_set_string(ctx_opt, "max_vram", "-1");
+				}
 			}
 
-			//sd_params.backend = "te=cpu"; // text encode on CPU
-			//sd_params.backend = "vae=cpu"; // VAE decode on CPU
-			//sd_params.backend = "controlnet=cpu"; // control net processing on CPU
-			if (is_text_encode_cpu)
-			{
-				sd_params.backend = "te=cpu";
-			}
+			std::string backend_str;
 			if (is_cpu)
 			{
-				sd_params.backend = "cpu"; // fully runs on CPU (slow)
+				backend_str = "cpu"; // fully runs on CPU (slow)
+			}
+			else if (!selected_gpu_device.empty())
+			{
+				if (is_text_encode_cpu)
+					backend_str = "all=" + selected_gpu_device + ",te=cpu";
+				else
+					backend_str = selected_gpu_device;
+			}
+			else if (is_text_encode_cpu)
+			{
+				backend_str = "te=cpu";
+			}
+			if (!backend_str.empty())
+			{
+				sd_opt_set_string(ctx_opt, "backend", backend_str.c_str());
 			}
 			if (offload_to_cpu)
 			{
-				sd_params.params_backend = "*=cpu"; // --offload-to-cpu param in the command line tool, allows larger models in small vram by offloading model to CPU RAM, but can still use the GPU for generation
+				sd_opt_set_string(ctx_opt, "params_backend", "*=cpu"); // --offload-to-cpu param in the command line tool, allows larger models in small vram by offloading model to CPU RAM, but can still use the GPU for generation
 			}
 
-			sd_ctx = new_sd_ctx(&sd_params);
-			if (sd_ctx != nullptr)
+			sd_status_t ctx_status = sd_ctx_create(ctx_opt, &sd_ctx);
+			sd_opt_free(ctx_opt);
+			if (ctx_status == SD_STATUS_OK && sd_ctx != nullptr)
 			{
+				sd_progress_options_t prog_opts = {};
+				prog_opts.console_progress = false;
+				prog_opts.preview.mode = "proj";
+				prog_opts.preview.interval = 2;
+				prog_opts.preview.denoised = true;
+				prog_opts.preview.noisy = false;
+				sd_ctx_set_progress_callback(sd_ctx, sd_progress_cb, &prog_ctx, &prog_opts);
+
 				if (mode == MODE::VIDEO)
 				{
-					sd_vid_gen_params_t vid_params;
-					sd_vid_gen_params_init(&vid_params);
-					vid_params.width = w2;
-					vid_params.height = h2;
-					vid_params.seed = seed;
-					vid_params.prompt = prompt.c_str();
-					vid_params.negative_prompt = negative_prompt.c_str();
+					sd_vid_gen_opt_t* vid_opt = sd_vid_gen_opt_create();
+					sd_opt_set_int(vid_opt, "width", w2);
+					sd_opt_set_int(vid_opt, "height", h2);
+					sd_opt_set_int(vid_opt, "seed", seed);
+					sd_opt_set_string(vid_opt, "prompt", prompt.c_str());
+					sd_opt_set_string(vid_opt, "negative_prompt", negative_prompt.c_str());
 
-					vid_params.fps = video_fps;
-					vid_params.video_frames = vid_params.fps * video_seconds + 1; // +1 start frame
+					const int requested_frames = video_fps * video_seconds + 1; // +1 start frame
+					sd_opt_set_int(vid_opt, "fps", video_fps);
+					sd_opt_set_int(vid_opt, "video_frames", requested_frames);
 
-					vid_params.strength = 1.0f;
-					vid_params.vace_strength = 1.0f;
+					sd_opt_set_float(vid_opt, "strength", 1.0);
+					sd_opt_set_float(vid_opt, "vace_strength", 1.0);
 
-					vid_params.vae_tiling_params.enabled = true;
-					vid_params.vae_tiling_params.temporal_tiling = true;
-
-					sd_sample_params_init(&vid_params.sample_params);
+					sd_opt_set_bool(vid_opt, "vae_tiling.enabled", true);
+					// For Sol-H3-VAE (Minimax H3 small), temporal tiling is only needed for longer clips (>5s) and can soften motion on short clips
+					sd_opt_set_bool(vid_opt, "vae_tiling.temporal_tiling", video_model != VIDEO_MODEL::MINIMAX_H3_SMALL || requested_frames > 124);
 
 					if (video_model == VIDEO_MODEL::WAN_2_2)
 					{
-						vid_params.sample_params.sample_method = EULER_SAMPLE_METHOD;
-						vid_params.sample_params.sample_steps = 30;
-						vid_params.sample_params.scheduler = SIMPLE_SCHEDULER;
-						vid_params.sample_params.eta = 0.0f;
-						vid_params.sample_params.flow_shift = 8.0f;
-
-						vid_params.sample_params.guidance.txt_cfg = 4.0f;
-						vid_params.sample_params.guidance.img_cfg = 1.0f;
-						vid_params.sample_params.guidance.distilled_guidance = 1.0f;
+						sd_opt_set_string(vid_opt, "sample.method", "euler");
+						sd_opt_set_int(vid_opt, "sample.steps", 20);
+						sd_opt_set_float(vid_opt, "sample.flow_shift", 5.0);
+						sd_opt_set_float(vid_opt, "sample.guidance.txt_cfg", 5.0);
 					}
 					else if (video_model == VIDEO_MODEL::LTX_2_3)
 					{
-						vid_params.sample_params.sample_method = EULER_SAMPLE_METHOD;
-						vid_params.sample_params.sample_steps = 8;
-						vid_params.sample_params.scheduler = SIMPLE_SCHEDULER;
-						vid_params.sample_params.eta = 0.0f;
-						vid_params.sample_params.flow_shift = 1.0f;
-
-						vid_params.sample_params.guidance.txt_cfg = 1.0f;
-						vid_params.sample_params.guidance.img_cfg = 1.0f;
-						vid_params.sample_params.guidance.distilled_guidance = 1.0f;
+						// Leave scheduler & flow_shift unset so sd.cpp uses LTX-2.3 distilled defaults (ltx2 scheduler)
+						sd_opt_set_string(vid_opt, "sample.method", "euler");
+						sd_opt_set_int(vid_opt, "sample.steps", 8);
+						sd_opt_set_float(vid_opt, "sample.guidance.txt_cfg", 1.0);
 					}
 					else if (video_model == VIDEO_MODEL::MINIMAX_H3)
 					{
-						vid_params.sample_params.sample_method = EULER_SAMPLE_METHOD;
-						vid_params.sample_params.sample_steps = 25;
-						vid_params.sample_params.scheduler = SIMPLE_SCHEDULER;
-						vid_params.sample_params.eta = 0.0f;
-						vid_params.sample_params.flow_shift = 12.0f;
-
-						vid_params.sample_params.guidance.txt_cfg = 1.0f;
-						vid_params.sample_params.guidance.img_cfg = 1.0f;
-						vid_params.sample_params.guidance.distilled_guidance = 1.0f;
+						sd_opt_set_string(vid_opt, "sample.method", "euler");
+						sd_opt_set_int(vid_opt, "sample.steps", 25);
+						sd_opt_set_float(vid_opt, "sample.flow_shift", 12.0);
+						sd_opt_set_float(vid_opt, "sample.guidance.txt_cfg", 1.0);
+					}
+					else if (video_model == VIDEO_MODEL::MINIMAX_H3_SMALL)
+					{
+						// HyperFlow H3 Flash 8-step distilled schedule (stronger motion than 6-step; includes video flow shift 12)
+						static const float hyperflow_h3_flash_8_sigmas[] = {
+							1.0f, 0.993909776f, 0.9842875f, 0.966063678f, 0.923076928f, 0.834942341f, 0.696852028f, 0.468753338f, 0.0f
+						};
+						sd_opt_set_string(vid_opt, "sample.method", "euler");
+						sd_opt_set_int(vid_opt, "sample.steps", 8);
+						sd_opt_set_float(vid_opt, "sample.flow_shift", 12.0);
+						sd_opt_set_floats(vid_opt, "sample.sigmas", hyperflow_h3_flash_8_sigmas, ARRAYSIZE(hyperflow_h3_flash_8_sigmas));
+						sd_opt_set_float(vid_opt, "sample.guidance.txt_cfg", 1.0);
 					}
 
-					std::vector<sd_image_t> sd_reference_images;
+					std::vector<RefImageRGB> sd_reference_images;
 
-					sd_image_t ref_img = {};
+					RefImageRGB ref_img = {};
 					if (rgba2 != nullptr)
 					{
 						ref_img = rgba2ref(rgba2, disp_w, disp_h);
@@ -2492,14 +2742,22 @@ void generation()
 					{
 						ref_img = rgba2ref(rgba, w, h);
 					}
-					if (video_model == VIDEO_MODEL::MINIMAX_H3 && !reference_images.empty())
+					if (is_minimax_video && !reference_images.empty())
 					{
 						// Minimax has separate model if reference images are used
-						sd_reference_images.push_back(ref_img);
+						if (ref_img.data)
+							sd_reference_images.push_back(ref_img);
 					}
-					else
+					else if (ref_img.data)
 					{
-						vid_params.init_image = ref_img;
+						int64_t init_shape[] = { 3, (int64_t)ref_img.width, (int64_t)ref_img.height };
+						sd_tensor_t* init_tensor = sd_tensor_create(SD_TENSOR_U8, 3, init_shape, ref_img.data, (size_t)ref_img.width * ref_img.height * 3);
+						if (init_tensor)
+						{
+							sd_opt_set_tensor(vid_opt, "init_image", init_tensor);
+							sd_tensor_free(init_tensor);
+						}
+						free(ref_img.data);
 					}
 
 					// Additional reference images
@@ -2507,28 +2765,65 @@ void generation()
 					{
 						if (rimg.rgba && rimg.w > 0 && rimg.h > 0)
 						{
-							sd_reference_images.push_back(rgba2ref(rimg.rgba, rimg.w, rimg.h));
+							RefImageRGB conv = rgba2ref(rimg.rgba, rimg.w, rimg.h);
+							if (conv.data)
+								sd_reference_images.push_back(conv);
 						}
 					}
 					if (!sd_reference_images.empty())
 					{
-						if (video_model == VIDEO_MODEL::MINIMAX_H3)
+						if (is_minimax_video)
 						{
-							vid_params.ref_images = sd_reference_images.data();
-							vid_params.ref_images_count = (int)sd_reference_images.size();
+							std::vector<sd_tensor_t*> ref_tensors;
+							for (const auto& r : sd_reference_images)
+							{
+								int64_t rshape[] = { 3, (int64_t)r.width, (int64_t)r.height };
+								sd_tensor_t* t = sd_tensor_create(SD_TENSOR_U8, 3, rshape, r.data, (size_t)r.width * r.height * 3);
+								if (t) ref_tensors.push_back(t);
+							}
+							if (!ref_tensors.empty())
+							{
+								sd_opt_set_tensors(vid_opt, "ref_images", ref_tensors.data(), ref_tensors.size());
+								for (auto* t : ref_tensors) sd_tensor_free(t);
+							}
 						}
 						else
 						{
-							vid_params.control_frames = sd_reference_images.data();
-							vid_params.control_frames_size = (int)sd_reference_images.size();
+							// Pack control_frames as a single 4D tensor [3, w2, h2, T]
+							const size_t frame_bytes = (size_t)w2 * h2 * 3;
+							std::vector<uint8_t> packed(frame_bytes * sd_reference_images.size());
+							for (size_t i = 0; i < sd_reference_images.size(); ++i)
+							{
+								const auto& r = sd_reference_images[i];
+								uint8_t* dst = packed.data() + i * frame_bytes;
+								if ((int)r.width == w2 && (int)r.height == h2)
+								{
+									memcpy(dst, r.data, frame_bytes);
+								}
+								else
+								{
+									stbir_resize_uint8_srgb(r.data, (int)r.width, (int)r.height, 0, dst, w2, h2, 0, STBIR_RGB);
+								}
+							}
+							int64_t cf_shape[] = { 3, (int64_t)w2, (int64_t)h2, (int64_t)sd_reference_images.size() };
+							sd_tensor_t* cf_tensor = sd_tensor_create(SD_TENSOR_U8, 4, cf_shape, packed.data(), packed.size());
+							if (cf_tensor)
+							{
+								sd_opt_set_tensor(vid_opt, "control_frames", cf_tensor);
+								sd_tensor_free(cf_tensor);
+							}
 						}
 					}
 
-					sd_audio_t* audio = nullptr;
-					sd_image_t* frames = nullptr;
-					int num_frames = 0;
-					if (generate_video(sd_ctx, &vid_params, &frames, &num_frames, &audio))
+					sd_result_t* vid_result = nullptr;
+					sd_status_t vid_status = sd_generate_video(sd_ctx, vid_opt, &vid_result);
+					sd_opt_free(vid_opt);
+					if (vid_status == SD_STATUS_OK && vid_result != nullptr)
 					{
+						const int num_frames = (int)sd_result_get_image_count(vid_result);
+						const int out_fps = sd_result_get_fps(vid_result) > 0 ? sd_result_get_fps(vid_result) : video_fps;
+						const sd_audio_t* audio = sd_result_get_audio(vid_result);
+
 						time_t t = std::time(nullptr);
 						struct tm* tmptr;
 						struct tm time_info;
@@ -2538,21 +2833,33 @@ void generation()
 						// Present last frame to window (history)
 						if (num_frames > 0)
 						{
-							sd_image_t* image = &frames[num_frames - 1];
-							EnterCriticalSection(&image_cs);
-							w = image->width;
-							h = image->height;
-							if (rgba)
+							const sd_tensor_t* last_frame = sd_result_get_image(vid_result, (size_t)(num_frames - 1));
+							if (last_frame != nullptr)
 							{
-								free(rgba);
-								rgba = nullptr;
+								const uint8_t* fdata = (const uint8_t*)sd_tensor_data(last_frame);
+								const int fw = (int)sd_tensor_dim(last_frame, 1);
+								const int fh = (int)sd_tensor_dim(last_frame, 2);
+								if (fdata && fw > 0 && fh > 0)
+								{
+									EnterCriticalSection(&image_cs);
+									w = fw;
+									h = fh;
+									if (rgba)
+									{
+										free(rgba);
+										rgba = nullptr;
+									}
+									rgba = (unsigned char*)malloc((size_t)w * h * 4);
+									rgb2rgba(fdata, rgba, w, h);
+									LeaveCriticalSection(&image_cs);
+									push_history(rgba, w, h);
+								}
 							}
-							rgba = (unsigned char*)malloc(w * h * 4);
-							rgb2rgba(image->data, rgba, w, h);
-							LeaveCriticalSection(&image_cs);
-							push_history(rgba, w, h);
 						}
 
+						wchar_t output_base[MAX_PATH] = {};
+						_snwprintf(output_base, MAX_PATH, L"%s%s", originalWorkingDir, L"/output");
+						CreateDirectory(output_base, 0);
 						wchar_t output_dir[MAX_PATH] = {};
 						_snwprintf(output_dir, MAX_PATH, L"%s%s", originalWorkingDir, L"/output/video");
 						CreateDirectory(output_dir, 0);
@@ -2560,6 +2867,7 @@ void generation()
 						// Save to MP4:
 						if (num_frames > 0)
 						{
+							const sd_tensor_t* first_frame = sd_result_get_image(vid_result, 0);
 							// 1. Setup Output Directory and File Path
 							std::wstringstream ss;
 							ss << output_dir << L"/";
@@ -2567,9 +2875,9 @@ void generation()
 							ss << L".mp4";
 							std::wstring output_file = ss.str();
 
-							int width = frames[0].width;
-							int height = frames[0].height;
-							UINT64 frameDuration = UINT64(10000000 / vid_params.fps); // 100-nanosecond units
+							int width = (int)sd_tensor_dim(first_frame, 1);
+							int height = (int)sd_tensor_dim(first_frame, 2);
+							UINT64 frameDuration = UINT64(10000000 / out_fps); // 100-nanosecond units
 
 							// 2. Initialize Media Foundation
 							CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -2580,7 +2888,16 @@ void generation()
 							Microsoft::WRL::ComPtr<IMFMediaType>  pMediaTypeIn;
 							DWORD videoStreamIndex = 0;
 							DWORD audioStreamIndex = 0;
-							const bool has_audio = (audio != nullptr && audio->data != nullptr && audio->sample_count > 0);
+							uint32_t audio_channels = 0;
+							uint64_t audio_sample_count = 0;
+							const float* audio_samples = nullptr;
+							if (audio != nullptr && audio->data != nullptr && audio->sample_rate > 0)
+							{
+								audio_channels = (uint32_t)sd_tensor_dim(audio->data, 0);
+								audio_sample_count = (uint64_t)sd_tensor_dim(audio->data, 1);
+								audio_samples = (const float*)sd_tensor_data(audio->data);
+							}
+							const bool has_audio = (audio_samples != nullptr && audio_channels > 0 && audio_sample_count > 0);
 
 							// 3. Create Sink Writer
 							if (SUCCEEDED(MFCreateSinkWriterFromURL(output_file.c_str(), NULL, NULL, &pSinkWriter)))
@@ -2592,7 +2909,7 @@ void generation()
 								pMediaTypeOut->SetUINT32(MF_MT_AVG_BITRATE, 5000000);
 								pMediaTypeOut->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
 								MFSetAttributeSize(pMediaTypeOut.Get(), MF_MT_FRAME_SIZE, width, height);
-								MFSetAttributeRatio(pMediaTypeOut.Get(), MF_MT_FRAME_RATE, (UINT32)vid_params.fps, 1);
+								MFSetAttributeRatio(pMediaTypeOut.Get(), MF_MT_FRAME_RATE, (UINT32)out_fps, 1);
 								MFSetAttributeRatio(pMediaTypeOut.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 								pSinkWriter->AddStream(pMediaTypeOut.Get(), &videoStreamIndex);
 
@@ -2602,13 +2919,20 @@ void generation()
 								pMediaTypeIn->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB24);
 								pMediaTypeIn->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
 								MFSetAttributeSize(pMediaTypeIn.Get(), MF_MT_FRAME_SIZE, width, height);
-								MFSetAttributeRatio(pMediaTypeIn.Get(), MF_MT_FRAME_RATE, (UINT32)vid_params.fps, 1);
+								MFSetAttributeRatio(pMediaTypeIn.Get(), MF_MT_FRAME_RATE, (UINT32)out_fps, 1);
 								MFSetAttributeRatio(pMediaTypeIn.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 								pSinkWriter->SetInputMediaType(videoStreamIndex, pMediaTypeIn.Get(), NULL);
 
 								// 6. Set Audio Stream (AAC Output, 16-bit PCM Input)
+								// Windows MF AAC Encoder MFT only supports 44100 or 48000 Hz and specific bitrates (e.g. 24000 B/s = 192 kbps).
+								bool audio_stream_ok = false;
+								uint32_t out_audio_rate = 48000;
+								std::vector<int16_t> pcm16_resampled;
 								if (has_audio)
 								{
+									out_audio_rate = (audio->sample_rate == 44100 || audio->sample_rate == 48000) ? audio->sample_rate : 48000;
+									const uint32_t out_channels = (audio_channels == 1 || audio_channels == 2) ? audio_channels : 2;
+
 									Microsoft::WRL::ComPtr<IMFMediaType> pAudioMediaTypeOut;
 									Microsoft::WRL::ComPtr<IMFMediaType> pAudioMediaTypeIn;
 
@@ -2616,23 +2940,49 @@ void generation()
 									MFCreateMediaType(&pAudioMediaTypeOut);
 									pAudioMediaTypeOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
 									pAudioMediaTypeOut->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-									pAudioMediaTypeOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, audio->channels);
-									pAudioMediaTypeOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, audio->sample_rate);
+									pAudioMediaTypeOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, out_channels);
+									pAudioMediaTypeOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, out_audio_rate);
 									pAudioMediaTypeOut->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-									pAudioMediaTypeOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, audio->sample_rate * audio->channels * 2);
-									pAudioMediaTypeOut->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, audio->channels * 2);
-									pSinkWriter->AddStream(pAudioMediaTypeOut.Get(), &audioStreamIndex);
+									pAudioMediaTypeOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000); // 192 kbps
 
 									// Input PCM 16-bit
 									MFCreateMediaType(&pAudioMediaTypeIn);
 									pAudioMediaTypeIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
 									pAudioMediaTypeIn->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, audio->channels);
-									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, audio->sample_rate);
+									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, out_channels);
+									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, out_audio_rate);
 									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, audio->channels * 2);
-									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, audio->sample_rate * audio->channels * 2);
-									pSinkWriter->SetInputMediaType(audioStreamIndex, pAudioMediaTypeIn.Get(), NULL);
+									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, out_channels * 2);
+									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, out_audio_rate * out_channels * 2);
+
+									if (SUCCEEDED(pSinkWriter->AddStream(pAudioMediaTypeOut.Get(), &audioStreamIndex)) &&
+										SUCCEEDED(pSinkWriter->SetInputMediaType(audioStreamIndex, pAudioMediaTypeIn.Get(), NULL)))
+									{
+										audio_stream_ok = true;
+										const uint64_t out_sample_count = (out_audio_rate == audio->sample_rate)
+											? audio_sample_count
+											: (uint64_t)((double)audio_sample_count * (double)out_audio_rate / (double)audio->sample_rate + 0.5);
+										pcm16_resampled.resize((size_t)(out_sample_count * out_channels));
+										const double ratio = (double)audio->sample_rate / (double)out_audio_rate;
+										for (uint64_t i = 0; i < out_sample_count; ++i)
+										{
+											double src_pos = (out_audio_rate == audio->sample_rate) ? (double)i : (double)i * ratio;
+											uint64_t idx0 = (uint64_t)src_pos;
+											if (idx0 >= audio_sample_count) idx0 = audio_sample_count - 1;
+											uint64_t idx1 = (idx0 + 1 < audio_sample_count) ? (idx0 + 1) : idx0;
+											float frac = (float)(src_pos - (double)idx0);
+											for (uint32_t ch = 0; ch < out_channels; ++ch)
+											{
+												uint32_t src_ch = (ch < audio_channels) ? ch : 0;
+												float s0 = audio_samples[idx0 * audio_channels + src_ch];
+												float s1 = audio_samples[idx1 * audio_channels + src_ch];
+												float sample = s0 + (s1 - s0) * frac;
+												if (sample > 1.0f) sample = 1.0f;
+												if (sample < -1.0f) sample = -1.0f;
+												pcm16_resampled[(size_t)(i * out_channels + ch)] = (int16_t)(sample * 32767.0f);
+											}
+										}
+									}
 								}
 
 								// 7. Start Writing
@@ -2643,6 +2993,8 @@ void generation()
 								int stride = width * 3;
 								for (int i = 0; i < num_frames; ++i)
 								{
+									const sd_tensor_t* frame_tensor = sd_result_get_image(vid_result, (size_t)i);
+									const BYTE* frame_data = (const BYTE*)sd_tensor_data(frame_tensor);
 									Microsoft::WRL::ComPtr<IMFSample>     pSample;
 									Microsoft::WRL::ComPtr<IMFMediaBuffer> pBuffer;
 									BYTE* pData = NULL;
@@ -2653,7 +3005,7 @@ void generation()
 									// Copy buffer: Flip bottom-up and swap RGB -> BGR
 									for (int y = 0; y < height; ++y)
 									{
-										const BYTE* srcRow = frames[i].data + (height - 1 - y) * stride;
+										const BYTE* srcRow = frame_data + (height - 1 - y) * stride;
 										BYTE* dstRow = pData + y * stride;
 
 										for (int x = 0; x < width; ++x)
@@ -2678,10 +3030,11 @@ void generation()
 								}
 
 								// Write Audio Sample
-								if (has_audio)
+								if (audio_stream_ok && !pcm16_resampled.empty())
 								{
-									size_t total_samples = audio->sample_count * audio->channels;
-									DWORD cbAudioBuffer = (DWORD)(total_samples * sizeof(int16_t));
+									const uint32_t out_channels = (audio_channels == 1 || audio_channels == 2) ? audio_channels : 2;
+									const uint64_t out_sample_count = pcm16_resampled.size() / out_channels;
+									DWORD cbAudioBuffer = (DWORD)(pcm16_resampled.size() * sizeof(int16_t));
 
 									Microsoft::WRL::ComPtr<IMFSample>     pAudioSample;
 									Microsoft::WRL::ComPtr<IMFMediaBuffer> pAudioBuffer;
@@ -2690,17 +3043,7 @@ void generation()
 									if (SUCCEEDED(MFCreateMemoryBuffer(cbAudioBuffer, &pAudioBuffer)))
 									{
 										pAudioBuffer->Lock(&pAudioData, NULL, NULL);
-
-										// Convert float PCM [-1.0f, 1.0f] to int16 PCM
-										int16_t* pcm16 = (int16_t*)pAudioData;
-										for (size_t s = 0; s < total_samples; ++s)
-										{
-											float sample = audio->data[s];
-											if (sample > 1.0f) sample = 1.0f;
-											if (sample < -1.0f) sample = -1.0f;
-											pcm16[s] = (int16_t)(sample * 32767.0f);
-										}
-
+										memcpy(pAudioData, pcm16_resampled.data(), cbAudioBuffer);
 										pAudioBuffer->Unlock();
 										pAudioBuffer->SetCurrentLength(cbAudioBuffer);
 
@@ -2708,7 +3051,7 @@ void generation()
 										pAudioSample->AddBuffer(pAudioBuffer.Get());
 
 										pAudioSample->SetSampleTime(0);
-										UINT64 audioDuration = (UINT64)audio->sample_count * 10000000 / audio->sample_rate;
+										UINT64 audioDuration = out_sample_count * 10000000ULL / out_audio_rate;
 										pAudioSample->SetSampleDuration(audioDuration);
 
 										pSinkWriter->WriteSample(audioStreamIndex, pAudioSample.Get());
@@ -2733,10 +3076,16 @@ void generation()
 								}
 							}
 						}
+						sd_result_free(vid_result);
 					}
 					else
 					{
 						final_errors = progress_errors;
+						if (final_errors.empty())
+						{
+							const char* err = sd_get_last_error();
+							if (err && err[0]) final_errors = err;
+						}
 					}
 					for (auto& x : sd_reference_images)
 					{
@@ -2745,69 +3094,58 @@ void generation()
 				}
 				else
 				{
-					sd_img_gen_params_t img_params;
-					sd_img_gen_params_init(&img_params);
-					img_params.width = w2;
-					img_params.height = h2;
-					img_params.seed = seed;
-					img_params.strength = 1.0f;
-					img_params.batch_count = batch_count;
-					img_params.vae_tiling_params.enabled = true; // reduces memory usage in VAE decode pass, but slower processing
-					img_params.prompt = prompt.c_str();
-					img_params.negative_prompt = negative_prompt.c_str();
+					sd_img_gen_opt_t* img_opt = sd_img_gen_opt_create();
+					sd_opt_set_int(img_opt, "width", w2);
+					sd_opt_set_int(img_opt, "height", h2);
+					sd_opt_set_int(img_opt, "seed", seed);
+					sd_opt_set_float(img_opt, "strength", 1.0);
+					sd_opt_set_int(img_opt, "batch_count", batch_count);
+					sd_opt_set_bool(img_opt, "vae_tiling.enabled", true); // reduces memory usage in VAE decode pass, but slower processing
+					sd_opt_set_string(img_opt, "prompt", prompt.c_str());
+					sd_opt_set_string(img_opt, "negative_prompt", negative_prompt.c_str());
 
-					sd_sample_params_init(&img_params.sample_params);
-					img_params.sample_params.eta = 0.0f;
-					img_params.sample_params.sample_method = EULER_SAMPLE_METHOD;
-
-					img_params.sample_params.guidance.txt_cfg = 1.0f;
-					img_params.sample_params.guidance.img_cfg = 1.0f;
-					img_params.sample_params.guidance.distilled_guidance = 1.0f;
+					sd_opt_set_string(img_opt, "sample.method", "euler");
+					sd_opt_set_float(img_opt, "sample.guidance.txt_cfg", 1.0);
 
 					if (image_model == IMAGE_MODEL::FLUX2_KLEIN_9B || (mode == MODE::IMAGE_EDIT && edit_model == EDIT_MODEL::FLUX2_KLEIN_9B))
 					{
-						img_params.sample_params.scheduler = FLUX2_SCHEDULER;
-						img_params.sample_params.sample_steps = 4;
+						sd_opt_set_string(img_opt, "sample.scheduler", "flux2");
+						sd_opt_set_int(img_opt, "sample.steps", 4);
 					}
 					else if (image_model == IMAGE_MODEL::FLUX2_KLEIN_4B || (mode == MODE::IMAGE_EDIT && edit_model == EDIT_MODEL::FLUX2_KLEIN_4B))
 					{
-						img_params.sample_params.scheduler = FLUX2_SCHEDULER;
-						img_params.sample_params.sample_steps = 4;
+						sd_opt_set_string(img_opt, "sample.scheduler", "flux2");
+						sd_opt_set_int(img_opt, "sample.steps", 4);
 					}
 					else if (image_model == IMAGE_MODEL::QWEN_IMAGE || (mode == MODE::IMAGE_EDIT && edit_model == EDIT_MODEL::QWEN_IMAGE_EDIT))
 					{
-						img_params.sample_params.scheduler = SIMPLE_SCHEDULER;
-						img_params.sample_params.sample_steps = 30;
-						img_params.sample_params.guidance.txt_cfg = 2.5f;
-						img_params.sample_params.flow_shift = 3.0f;
+						sd_opt_set_int(img_opt, "sample.steps", 20);
+						sd_opt_set_float(img_opt, "sample.guidance.txt_cfg", 4.0);
+						sd_opt_set_float(img_opt, "sample.flow_shift", 3.0);
 					}
 					else if (image_model == IMAGE_MODEL::Z_IMAGE_TURBO)
 					{
-						img_params.sample_params.scheduler = SIMPLE_SCHEDULER;
-						img_params.sample_params.sample_steps = 8;
+						sd_opt_set_int(img_opt, "sample.steps", 9);
 					}
 					else if (image_model == IMAGE_MODEL::Z_IMAGE_BASE)
 					{
-						img_params.sample_params.scheduler = SIMPLE_SCHEDULER;
-						img_params.sample_params.sample_steps = 32;
-						img_params.sample_params.guidance.txt_cfg = 5.0f;
+						sd_opt_set_int(img_opt, "sample.steps", 20);
+						sd_opt_set_float(img_opt, "sample.guidance.txt_cfg", 4.0);
 					}
 					else if (image_model == IMAGE_MODEL::ERNIE_IMAGE)
 					{
-						img_params.sample_params.scheduler = SIMPLE_SCHEDULER;
-						img_params.sample_params.sample_steps = 8;
+						sd_opt_set_int(img_opt, "sample.steps", 8);
 					}
 					else if (image_model == IMAGE_MODEL::STABLE_DIFFUSION_3_5)
 					{
-						img_params.sample_params.scheduler = SGM_UNIFORM_SCHEDULER;
-						img_params.sample_params.sample_steps = 28;
-						img_params.sample_params.guidance.txt_cfg = 3.5f;
+						sd_opt_set_int(img_opt, "sample.steps", 28);
+						sd_opt_set_float(img_opt, "sample.guidance.txt_cfg", 4.5);
 					}
 
-					std::vector<sd_image_t> sd_reference_images;
+					std::vector<RefImageRGB> sd_reference_images;
 					if (mode == MODE::IMAGE_EDIT)
 					{
-						sd_image_t ref_img = {};
+						RefImageRGB ref_img = {};
 						if (rgba2 != nullptr)
 						{
 							ref_img = rgba2ref(rgba2, disp_w, disp_h);
@@ -2826,49 +3164,87 @@ void generation()
 						{
 							if (rimg.rgba && rimg.w > 0 && rimg.h > 0)
 							{
-								sd_reference_images.push_back(rgba2ref(rimg.rgba, rimg.w, rimg.h));
+								RefImageRGB conv = rgba2ref(rimg.rgba, rimg.w, rimg.h);
+								if (conv.data)
+									sd_reference_images.push_back(conv);
 							}
 						}
 					}
 
 					if (!sd_reference_images.empty())
 					{
-						img_params.ref_images = sd_reference_images.data();
-						img_params.ref_images_count = (int)sd_reference_images.size();
+						std::vector<sd_tensor_t*> ref_tensors;
+						for (const auto& r : sd_reference_images)
+						{
+							int64_t rshape[] = { 3, (int64_t)r.width, (int64_t)r.height };
+							sd_tensor_t* t = sd_tensor_create(SD_TENSOR_U8, 3, rshape, r.data, (size_t)r.width * r.height * 3);
+							if (t) ref_tensors.push_back(t);
+						}
+						if (!ref_tensors.empty())
+						{
+							sd_opt_set_tensors(img_opt, "ref_images", ref_tensors.data(), ref_tensors.size());
+							for (auto* t : ref_tensors) sd_tensor_free(t);
+						}
 					}
 
-					sd_image_t* images = nullptr;
-					int num_images = 0;
-					if (generate_image(sd_ctx, &img_params, &images, &num_images))
+					sd_result_t* img_result = nullptr;
+					sd_status_t img_status = sd_generate_image(sd_ctx, img_opt, &img_result);
+					sd_opt_free(img_opt);
+					if (img_status == SD_STATUS_OK && img_result != nullptr)
 					{
+						const int num_images = (int)sd_result_get_image_count(img_result);
 						for (int batch_index = 0; batch_index < num_images; ++batch_index)
 						{
-							const sd_image_t& image = images[batch_index];
-							EnterCriticalSection(&image_cs);
-							w = image.width;
-							h = image.height;
-							if (rgba)
+							const sd_tensor_t* image = sd_result_get_image(img_result, (size_t)batch_index);
+							if (!image) continue;
+							const uint8_t* idata = (const uint8_t*)sd_tensor_data(image);
+							const int iw = (int)sd_tensor_dim(image, 1);
+							const int ih = (int)sd_tensor_dim(image, 2);
+							if (idata && iw > 0 && ih > 0)
 							{
-								free(rgba);
-								rgba = nullptr;
+								EnterCriticalSection(&image_cs);
+								w = iw;
+								h = ih;
+								if (rgba)
+								{
+									free(rgba);
+									rgba = nullptr;
+								}
+								rgba = (unsigned char*)malloc((size_t)w * h * 4);
+								rgb2rgba(idata, rgba, w, h);
+								LeaveCriticalSection(&image_cs);
+								push_history(rgba, w, h, true, batch_index); // save output!
 							}
-							rgba = (unsigned char*)malloc(w * h * 4);
-							rgb2rgba(image.data, rgba, w, h);
-							LeaveCriticalSection(&image_cs);
-							push_history(rgba, w, h, true, batch_index); // save output!
 						}
+						sd_result_free(img_result);
 					}
 					else
 					{
 						final_errors = progress_errors;
+						if (final_errors.empty())
+						{
+							const char* err = sd_get_last_error();
+							if (err && err[0]) final_errors = err;
+						}
 					}
 					for (auto& x : sd_reference_images)
 					{
 						free(x.data);
 					}
 				}
-				free_sd_ctx(sd_ctx);
+				sd_ctx_set_progress_callback(sd_ctx, nullptr, nullptr, nullptr);
+				sd_ctx_free(sd_ctx);
 			}
+			else
+			{
+				final_errors = progress_errors;
+				if (final_errors.empty())
+				{
+					const char* err = sd_get_last_error();
+					if (err && err[0]) final_errors = err;
+				}
+			}
+			sd_set_log_callback(nullptr, nullptr, false);
 
 			while (true)
 			{
@@ -2889,7 +3265,7 @@ void generation()
 		cancel_request.store(false);
 		sd_ctx = nullptr;
 		progress = 0;
-		redraw();
+		if (window) PostMessage(window, WM_APP + 4, 0, 0);
 	});
 
 	SetThreadDescription((HANDLE)worker.native_handle(), L"AI");
@@ -2900,30 +3276,94 @@ void generation()
 	SetTimer(window, IDT_ANIM, 40, NULL); // ~25 fps
 }
 
+void save_settings(HWND hWnd = nullptr)
+{
+	HKEY hKey = nullptr;
+	if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\mini-ai", 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS)
+	{
+		auto write_dword = [&](const wchar_t* name, DWORD val) {
+			RegSetValueExW(hKey, name, 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+		};
+		write_dword(L"GenWidth", (DWORD)w2);
+		write_dword(L"GenHeight", (DWORD)h2);
+		write_dword(L"TextHeight", (DWORD)text_height);
+		write_dword(L"OffloadToCPU", offload_to_cpu ? 1 : 0);
+		write_dword(L"TextEncodeCPU", is_text_encode_cpu ? 1 : 0);
+		write_dword(L"UseCPU", is_cpu ? 1 : 0);
+		write_dword(L"Mode", (DWORD)mode);
+		write_dword(L"ImageModel", (DWORD)image_model);
+		write_dword(L"EditModel", (DWORD)edit_model);
+		write_dword(L"TextModel", (DWORD)text_model);
+		write_dword(L"VideoModel", (DWORD)video_model);
+		write_dword(L"BatchCount", (DWORD)batch_count);
+		write_dword(L"VideoFPS", (DWORD)video_fps);
+		write_dword(L"VideoSeconds", (DWORD)video_seconds);
+		wchar_t gpuBuf[128] = {};
+		MultiByteToWideChar(CP_UTF8, 0, selected_gpu_device.c_str(), -1, gpuBuf, ARRAYSIZE(gpuBuf));
+		RegSetValueExW(hKey, L"GpuDevice", 0, REG_SZ, (const BYTE*)gpuBuf, (DWORD)((wcslen(gpuBuf) + 1) * sizeof(wchar_t)));
+		if (hWnd)
+		{
+			WINDOWPLACEMENT wp = {};
+			wp.length = sizeof(wp);
+			if (GetWindowPlacement(hWnd, &wp))
+				RegSetValueExW(hKey, L"WindowPlacement", 0, REG_BINARY, (const BYTE*)&wp, sizeof(wp));
+		}
+		RegCloseKey(hKey);
+	}
+}
+
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR lpCmdLine, _In_ int nCmdShow)
 {
 	_wgetcwd(originalWorkingDir, MAX_PATH); // save original working dir at startup
 	InitializeCriticalSection(&image_cs);
 	CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
-	// Load settings from registry (generation resolution + textbox height)
+	// Load settings from registry (generation resolution, textbox height, CPU/GPU options, and model selections)
 	{
 		HKEY hKey = nullptr;
 		if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\mini-ai", 0, KEY_READ, &hKey) == ERROR_SUCCESS)
 		{
-			DWORD val = 0, size = sizeof(val), type = 0;
-			if (RegQueryValueExW(hKey, L"GenWidth", nullptr, &type, (BYTE*)&val, &size) == ERROR_SUCCESS && type == REG_DWORD && val >= 64 && val <= 8192)
+			auto read_dword = [&](const wchar_t* name, DWORD& out) -> bool {
+				DWORD size = sizeof(out), type = 0;
+				return RegQueryValueExW(hKey, name, nullptr, &type, (BYTE*)&out, &size) == ERROR_SUCCESS && type == REG_DWORD;
+			};
+			DWORD val = 0;
+			if (read_dword(L"GenWidth", val) && val >= 64 && val <= 8192)
 				w2 = (int)val;
-			if (RegQueryValueExW(hKey, L"GenHeight", nullptr, &type, (BYTE*)&val, &size) == ERROR_SUCCESS && type == REG_DWORD && val >= 64 && val <= 8192)
+			if (read_dword(L"GenHeight", val) && val >= 64 && val <= 8192)
 				h2 = (int)val;
-			if (RegQueryValueExW(hKey, L"TextHeight", nullptr, &type, (BYTE*)&val, &size) == ERROR_SUCCESS && type == REG_DWORD && val >= 40 && val <= 800)
+			if (read_dword(L"TextHeight", val) && val >= 40 && val <= 800)
 				text_height = (int)val;
-			if (RegQueryValueExW(hKey, L"OffloadToCPU", nullptr, &type, (BYTE*)&val, &size) == ERROR_SUCCESS && type == REG_DWORD)
-				offload_to_cpu = val == 0 ? false : true;
-			if (RegQueryValueExW(hKey, L"TextEncodeCPU", nullptr, &type, (BYTE*)&val, &size) == ERROR_SUCCESS && type == REG_DWORD)
-				is_text_encode_cpu = val == 0 ? false : true;
-			if (RegQueryValueExW(hKey, L"UseCPU", nullptr, &type, (BYTE*)&val, &size) == ERROR_SUCCESS && type == REG_DWORD)
-				is_cpu = val == 0 ? false : true;
+			if (read_dword(L"OffloadToCPU", val))
+				offload_to_cpu = val != 0;
+			if (read_dword(L"TextEncodeCPU", val))
+				is_text_encode_cpu = val != 0;
+			if (read_dword(L"UseCPU", val))
+				is_cpu = val != 0;
+			if (read_dword(L"Mode", val) && val <= (DWORD)MODE::VIDEO)
+				mode = (MODE)val;
+			if (read_dword(L"ImageModel", val) && val <= (DWORD)IMAGE_MODEL::ERNIE_IMAGE)
+				image_model = (IMAGE_MODEL)val;
+			if (read_dword(L"EditModel", val) && val <= (DWORD)EDIT_MODEL::QWEN_IMAGE_EDIT)
+				edit_model = (EDIT_MODEL)val;
+			if (read_dword(L"TextModel", val) && val <= (DWORD)TEXT_MODEL::GEMMA_4)
+				text_model = (TEXT_MODEL)val;
+			if (read_dword(L"VideoModel", val) && val <= (DWORD)VIDEO_MODEL::MINIMAX_H3_SMALL)
+				video_model = (VIDEO_MODEL)val;
+			if (read_dword(L"BatchCount", val) && (val == 1 || val == 4 || val == 8 || val == 16))
+				batch_count = (int)val;
+			if (read_dword(L"VideoFPS", val) && val >= 1 && val <= 120)
+				video_fps = (int)val;
+			if (read_dword(L"VideoSeconds", val) && val >= 1 && val <= 60)
+				video_seconds = (int)val;
+			wchar_t gpuBuf[128] = {};
+			DWORD gpuSize = sizeof(gpuBuf), gpuType = 0;
+			if (RegQueryValueExW(hKey, L"GpuDevice", nullptr, &gpuType, (BYTE*)gpuBuf, &gpuSize) == ERROR_SUCCESS && gpuType == REG_SZ)
+			{
+				char u8Gpu[128] = {};
+				WideCharToMultiByte(CP_UTF8, 0, gpuBuf, -1, u8Gpu, sizeof(u8Gpu), nullptr, nullptr);
+				selected_gpu_device = u8Gpu;
+			}
 			RegCloseKey(hKey);
 		}
 	}
@@ -2949,6 +3389,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 			{
 				if (load_video_file(path))
 					video_play();
+				free(path);
 				update_undo_redo_states();
 			}
 		}
@@ -2980,35 +3421,20 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 		case WM_APP + 3: // lightweight UI refresh after play/pause/end/error
 			InvalidateRect(hWnd, NULL, FALSE);
 			break;
+		case WM_APP + 4: // thread-safe full redraw posted from background worker
+			redraw();
+			break;
 		case WM_DESTROY:
 			exiting = true;
 			KillTimer(hWnd, IDT_ANIM);
 			KillTimer(hWnd, IDT_MEM);
 			KillTimer(hWnd, IDT_VIDEO);
-			// Save settings to registry
+			save_settings(hWnd);
+			for (auto& entry : history)
 			{
-				HKEY hKey = nullptr;
-				if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\mini-ai", 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS)
-				{
-					DWORD val = (DWORD)w2;
-					RegSetValueExW(hKey, L"GenWidth", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
-					val = (DWORD)h2;
-					RegSetValueExW(hKey, L"GenHeight", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
-					val = (DWORD)text_height;
-					RegSetValueExW(hKey, L"TextHeight", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
-					val = offload_to_cpu ? 1 : 0;
-					RegSetValueExW(hKey, L"OffloadToCPU", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
-					val = is_text_encode_cpu ? 1 : 0;
-					RegSetValueExW(hKey, L"TextEncodeCPU", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
-					val = is_cpu ? 1 : 0;
-					RegSetValueExW(hKey, L"UseCPU", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
-					WINDOWPLACEMENT wp = {};
-					wp.length = sizeof(wp);
-					if (GetWindowPlacement(hWnd, &wp))
-						RegSetValueExW(hKey, L"WindowPlacement", 0, REG_BINARY, (const BYTE*)&wp, sizeof(wp));
-					RegCloseKey(hKey);
-				}
+				if (entry.data) free(entry.data);
 			}
+			history.clear();
 			clear_ref_images();
 			clear_video_player();
 			PostQuitMessage(0);
@@ -3669,6 +4095,16 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 
 				AppendMenu(hMenu, MF_SEPARATOR, 0, NULL);
 
+				enumerate_gpu_devices();
+				HMENU hGPUMenu = CreatePopupMenu();
+				AppendMenu(hGPUMenu, MF_STRING | (selected_gpu_device.empty() ? MF_CHECKED : 0), 5000, L"Auto");
+				for (size_t i = 0; i < gpu_devices.size(); ++i)
+				{
+					UINT flags = MF_STRING | (selected_gpu_device == gpu_devices[i].name ? MF_CHECKED : 0);
+					AppendMenu(hGPUMenu, flags, 5001 + (UINT_PTR)i, gpu_devices[i].display.c_str());
+				}
+				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hGPUMenu, L"GPU device...");
+
 				HMENU hCPUMenu = CreatePopupMenu();
 				AppendMenu(hCPUMenu, MF_STRING | (offload_to_cpu ? MF_CHECKED : 0), 1104, L"Offload params to CPU");
 				AppendMenu(hCPUMenu, MF_STRING | (is_text_encode_cpu ? MF_CHECKED : 0), 1105, L"Use CPU for text encode (slow)");
@@ -3708,6 +4144,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				AppendMenu(hVideoModelMenu, MF_STRING | (video_model == VIDEO_MODEL::WAN_2_2 ? MF_CHECKED : 0), 1400, L"Wan 2.2");
 				AppendMenu(hVideoModelMenu, MF_STRING | (video_model == VIDEO_MODEL::LTX_2_3 ? MF_CHECKED : 0), 1410, L"LTX 2.3");
 				AppendMenu(hVideoModelMenu, MF_STRING | (video_model == VIDEO_MODEL::MINIMAX_H3 ? MF_CHECKED : 0), 1420, L"Minimax H3");
+				AppendMenu(hVideoModelMenu, MF_STRING | (video_model == VIDEO_MODEL::MINIMAX_H3_SMALL ? MF_CHECKED : 0), 1421, L"Minimax H3 small");
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hVideoModelMenu, L"Video generation model...");
 
 				AppendMenu(hMenu, MF_SEPARATOR, 0, NULL);
@@ -3849,6 +4286,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				else if (selection == 1420) {
 					video_model = VIDEO_MODEL::MINIMAX_H3;
 				}
+				else if (selection == 1421) {
+					video_model = VIDEO_MODEL::MINIMAX_H3_SMALL;
+				}
 				else if (selection == 1500) {
 					edit_model = EDIT_MODEL::FLUX2_KLEIN_9B;
 				}
@@ -3861,6 +4301,18 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				else if (selection == 8000) // about
 				{
 					MessageBox(hWnd, L"Created by: Turánszki János\nhttps://github.com/turanszkij/mini-ai\n\nOpen source libraries used:\n- llama\n- stable-diffusion.cpp\n- stb_image.h\n- stb_image_write.h\n- stb_image_resize2.h\n", L"Mini-AI", MB_OK | MB_ICONINFORMATION);
+				}
+				else if (selection == 5000) // GPU device: Auto
+				{
+					selected_gpu_device.clear();
+				}
+				else if (selection >= 5001 && selection < 6000) // GPU device selection
+				{
+					size_t idx = (size_t)(selection - 5001);
+					if (idx < gpu_devices.size())
+					{
+						selected_gpu_device = gpu_devices[idx].name;
+					}
 				}
 				else if (selection >= 4000) // video preset selection
 				{
@@ -3900,6 +4352,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 					}
 					resize_fixed = false;
 				}
+
+				if (selection != 0)
+					save_settings(hWnd);
 
 				DestroyMenu(hMenu);
 				return 0;
@@ -4035,6 +4490,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 					mode = MODE::VIDEO;
 					break;
 				}
+
+				if (selection != 0)
+					save_settings(hWnd);
 
 				DestroyMenu(hMenu);
 
