@@ -44,6 +44,7 @@
 #include <iostream>
 #include <vector>
 #include <cmath>
+#include <csignal>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_WINDOWS_UTF8
@@ -113,6 +114,53 @@ static std::atomic_bool cancel_request{ false }; // true when user pushed STOP b
 static std::wstring current_download; // if model is downloading, this is printed to feedback text
 static std::string progress_errors; // errors while generation is running are collected here but not presented to user yet
 static std::string final_errors; // if generation fails then the errors wil be copied here and shown to user
+static CRITICAL_SECTION log_cs;
+static bool log_cs_inited = false;
+
+void append_error_log(const char* text)
+{
+	if (!text || !text[0] || !originalWorkingDir[0])
+		return;
+	if (log_cs_inited) EnterCriticalSection(&log_cs);
+	wchar_t log_path[MAX_PATH] = {};
+	_snwprintf(log_path, MAX_PATH, L"%s/log.txt", originalWorkingDir);
+	FILE* f = _wfopen(log_path, L"ab");
+	if (f)
+	{
+		time_t t = std::time(nullptr);
+		struct tm time_info = {};
+		localtime_s(&time_info, &t);
+		char ts[32] = {};
+		snprintf(ts, sizeof(ts), "[%04d-%02d-%02d %02d:%02d:%02d] ",
+			time_info.tm_year + 1900, time_info.tm_mon + 1, time_info.tm_mday,
+			time_info.tm_hour, time_info.tm_min, time_info.tm_sec);
+		fwrite(ts, 1, strlen(ts), f);
+		size_t len = strlen(text);
+		fwrite(text, 1, len, f);
+		if (len == 0 || text[len - 1] != '\n')
+			fwrite("\n", 1, 1, f);
+		fflush(f);
+		fclose(f);
+	}
+	if (log_cs_inited) LeaveCriticalSection(&log_cs);
+}
+
+static LONG WINAPI crash_exception_handler(EXCEPTION_POINTERS* ep)
+{
+	char buf[256] = {};
+	DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+	void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+	snprintf(buf, sizeof(buf), "CRASH: Unhandled exception 0x%08lX at %p", code, addr);
+	append_error_log(buf);
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void crash_abort_handler(int sig)
+{
+	char buf[128] = {};
+	snprintf(buf, sizeof(buf), "CRASH: Process abort (signal %d)", sig);
+	append_error_log(buf);
+}
 static std::string thinking_text; // thinking text output if model has one
 static CRITICAL_SECTION image_cs; // protects rgba / rgba2 / w,h,disp_* between UI and generation threads
 static HWND window = nullptr;
@@ -1876,6 +1924,7 @@ void generation()
 				if (level >= GGML_LOG_LEVEL_ERROR)
 				{
 					progress_errors += text;
+					append_error_log(text);
 				}
 				int cnt = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
 				std::wstring wstr(cnt, 0);
@@ -2336,6 +2385,7 @@ void generation()
 				if (level == SD_LOG_ERROR)
 				{
 					progress_errors += text;
+					append_error_log(text);
 					if (window) InvalidateRect(window, NULL, FALSE);
 				}
 				int cnt = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
@@ -2625,7 +2675,8 @@ void generation()
 			sd_opt_set_string(ctx_opt, "wtype", "auto");
 			sd_opt_set_int(ctx_opt, "n_threads", -1);
 			sd_opt_set_string(ctx_opt, "rng_type", "std_default");
-			sd_opt_set_bool(ctx_opt, "vae_conv_direct", true);
+			sd_opt_set_bool(ctx_opt, "vae_conv_direct", false);
+			sd_opt_set_string(ctx_opt, "conv_direct_mode", "off");
 			sd_opt_set_bool(ctx_opt, "diffusion_flash_attn", true);
 			sd_opt_set_bool(ctx_opt, "run_once", true);
 
@@ -3084,7 +3135,11 @@ void generation()
 						if (final_errors.empty())
 						{
 							const char* err = sd_get_last_error();
-							if (err && err[0]) final_errors = err;
+							if (err && err[0])
+							{
+								final_errors = err;
+								append_error_log(err);
+							}
 						}
 					}
 					for (auto& x : sd_reference_images)
@@ -3224,7 +3279,11 @@ void generation()
 						if (final_errors.empty())
 						{
 							const char* err = sd_get_last_error();
-							if (err && err[0]) final_errors = err;
+							if (err && err[0])
+							{
+								final_errors = err;
+								append_error_log(err);
+							}
 						}
 					}
 					for (auto& x : sd_reference_images)
@@ -3316,6 +3375,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 {
 	_wgetcwd(originalWorkingDir, MAX_PATH); // save original working dir at startup
 	InitializeCriticalSection(&image_cs);
+	InitializeCriticalSection(&log_cs);
+	log_cs_inited = true;
+	SetUnhandledExceptionFilter(crash_exception_handler);
+	signal(SIGABRT, crash_abort_handler);
 	CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
 	// Load settings from registry (generation resolution, textbox height, CPU/GPU options, and model selections)
