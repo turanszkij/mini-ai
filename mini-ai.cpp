@@ -77,6 +77,8 @@
 #define IDC_CLEAR_BUTTON 104
 #define IDC_UNDO_BUTTON 105
 #define IDC_REDO_BUTTON 106
+#define IDC_VIDEO_FPS_COMBO 107
+#define IDC_VIDEO_SECONDS_COMBO 108
 
 // Shortcut Command IDs
 #define ID_ACCEL_LOAD     201
@@ -172,6 +174,16 @@ static HWND hBtnClear = nullptr;
 static HWND hBtnGenerate = nullptr;
 static HWND hBtnUndo = nullptr;
 static HWND hBtnRedo = nullptr;
+static HWND hLblVideoFps = nullptr;
+static HWND hCmbVideoFps = nullptr;
+static HWND hLblVideoSeconds = nullptr;
+static HWND hCmbVideoSeconds = nullptr;
+static HFONT hSettingsFont = nullptr;
+static const int settings_bar_height = 42; // height of the video settings bar (only visible in video mode)
+static const int video_fps_min = 1, video_fps_max = 120;
+static const int video_seconds_min = 1, video_seconds_max = 60;
+static const int video_fps_presets[] = { 8, 12, 16, 24, 30, 60 };
+static const int video_seconds_presets[] = { 1, 2, 3, 4, 5, 8, 10 };
 
 enum class MODE
 {
@@ -326,6 +338,10 @@ int get_ref_container_height()
 		return reference_image_area_height;
 	}
 	return 0;
+}
+int get_settings_bar_height()
+{
+	return mode == MODE::VIDEO ? settings_bar_height : 0;
 }
 
 // video player stuff
@@ -738,18 +754,6 @@ static const ResolutionPreset resolution_presets[] = {
 	{960, 1280}
 };
 
-struct VideoPreset { int fps, seconds; };
-static const VideoPreset video_presets[] = {
-	{8, 4},
-	{8, 10},
-	{16, 2},
-	{16, 4},
-	{16, 10},
-	{24, 2},
-	{24, 4},
-	{24, 10},
-};
-
 struct HistoryEntry
 {
 	unsigned char* data;
@@ -796,7 +800,7 @@ void resize_window_to_image()
 	get_content_size(cw, ch);
 	if (cw < 1) cw = 1;
 	if (ch < 1) ch = 1;
-	RECT rc = { 0, 0, cw, ch + get_ref_container_height() + splitter_thickness + button_height + text_height};
+	RECT rc = { 0, 0, cw, ch + get_ref_container_height() + splitter_thickness + button_height + text_height + get_settings_bar_height() };
 	AdjustWindowRect(&rc, (DWORD)GetWindowLongPtr(window, GWL_STYLE), GetMenu(window) != NULL);
 	SetWindowPos(window, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
 }
@@ -905,6 +909,60 @@ void get_memory_status_string(wchar_t* out, size_t out_chars)
 	}
 }
 
+// Lays out the always-visible video settings bar (between the prompt textbox and the bottom buttons)
+void layout_video_settings_bar(int y)
+{
+	if (!hCmbVideoFps || !hCmbVideoSeconds || !hLblVideoFps || !hLblVideoSeconds)
+		return;
+	const bool visible = get_settings_bar_height() > 0;
+	const int show = visible ? SW_SHOW : SW_HIDE;
+	ShowWindow(hLblVideoFps, show);
+	ShowWindow(hCmbVideoFps, show);
+	ShowWindow(hLblVideoSeconds, show);
+	ShowWindow(hCmbVideoSeconds, show);
+	if (!visible)
+		return;
+
+	// Measure label text widths with the settings font
+	auto measure = [](HWND hLabel) -> int {
+		wchar_t text[64] = {};
+		GetWindowText(hLabel, text, ARRAYSIZE(text));
+		HDC dc = GetDC(hLabel);
+		HFONT old = (HFONT)SelectObject(dc, hSettingsFont);
+		SIZE sz = {};
+		GetTextExtentPoint32(dc, text, (int)wcslen(text), &sz);
+		SelectObject(dc, old);
+		ReleaseDC(hLabel, dc);
+		return sz.cx;
+	};
+
+	const int margin = 8;
+	const int label_gap = 6;
+	const int combo_list_h = 300; // dropdown list height
+	const int group_gap = 16;
+
+	// Height of the closed combobox is determined by its font; center it vertically in the bar
+	RECT crc = {};
+	GetWindowRect(hCmbVideoFps, &crc);
+	int combo_h = crc.bottom - crc.top;
+	if (combo_h <= 0 || combo_h > settings_bar_height) combo_h = settings_bar_height - 8;
+	const int combo_y = y + (settings_bar_height - combo_h) / 2;
+
+	// Two equal-width groups (label + combo) spanning the whole window width
+	const int lw_fps = measure(hLblVideoFps) + 4;
+	const int lw_sec = measure(hLblVideoSeconds) + 4;
+	const int group_w = (w2 - margin * 2 - group_gap) / 2;
+	const int combo_w_fps = max(40, group_w - lw_fps - label_gap);
+	const int combo_w_sec = max(40, group_w - lw_sec - label_gap);
+
+	int x = margin;
+	MoveWindow(hLblVideoFps, x, y, lw_fps, settings_bar_height, TRUE);
+	MoveWindow(hCmbVideoFps, x + lw_fps + label_gap, combo_y, combo_w_fps, combo_list_h, TRUE);
+	x = margin + group_w + group_gap;
+	MoveWindow(hLblVideoSeconds, x, y, lw_sec, settings_bar_height, TRUE);
+	MoveWindow(hCmbVideoSeconds, x + lw_sec + label_gap, combo_y, combo_w_sec, combo_list_h, TRUE);
+}
+
 void redraw()
 {
 	wchar_t mem_status[128] = {};
@@ -984,6 +1042,9 @@ void redraw()
 		y += text_height;
 	}
 
+	layout_video_settings_bar(y);
+	y += get_settings_bar_height();
+
 	if (hBtnLoad)		MoveWindow(hBtnLoad, 0, y, button_height, button_height, TRUE);
 	if (hBtnSave)		MoveWindow(hBtnSave, button_height, y, button_height, button_height, TRUE);
 	if (hBtnCopy)		MoveWindow(hBtnCopy, button_height * 2, y, button_height, button_height, TRUE);
@@ -994,7 +1055,7 @@ void redraw()
 
 	if (window && (!IsZoomed(window) || resize_fixed))
 	{
-		RECT rc = { 0, 0, w2, h2 + get_ref_container_height() + splitter_thickness + text_height + button_height };
+		RECT rc = { 0, 0, w2, h2 + get_ref_container_height() + splitter_thickness + text_height + get_settings_bar_height() + button_height };
 		AdjustWindowRect(&rc, (DWORD)GetWindowLongPtr(window, GWL_STYLE), GetMenu(window) != NULL);
 		SetWindowPos(window, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
 	}
@@ -3440,7 +3501,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 			if (!resize_fixed)
 			{
 				w2 = LOWORD(lParam);
-				h2 = HIWORD(lParam) - text_height - button_height - splitter_thickness - get_ref_container_height();
+				h2 = HIWORD(lParam) - text_height - get_settings_bar_height() - button_height - splitter_thickness - get_ref_container_height();
 			}
 			redraw();
 		}
@@ -4083,11 +4144,85 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				DeleteObject(hBmp);
 			}
 
+			// Video settings bar background (child controls are excluded so they don't flicker)
+			if (get_settings_bar_height() > 0)
+			{
+				const int bar_y = h2 + ref_h + splitter_thickness + text_height;
+				RECT bar_rect = { 0, bar_y, w2, bar_y + get_settings_bar_height() };
+				const int saved_dc = SaveDC(hdc);
+				for (HWND child : { hLblVideoFps, hCmbVideoFps, hLblVideoSeconds, hCmbVideoSeconds })
+				{
+					if (child && IsWindowVisible(child))
+					{
+						RECT crc = {};
+						GetWindowRect(child, &crc);
+						MapWindowPoints(NULL, hWnd, (POINT*)&crc, 2);
+						ExcludeClipRect(hdc, crc.left, crc.top, crc.right, crc.bottom);
+					}
+				}
+				HBRUSH hBarBrush = CreateSolidBrush(RGB(30, 30, 30));
+				FillRect(hdc, &bar_rect, hBarBrush);
+				DeleteObject(hBarBrush);
+				RestoreDC(hdc, saved_dc);
+			}
+
 			EndPaint(hWnd, &ps);
 		}
 		break;
 
 		case WM_COMMAND:
+			if (LOWORD(wParam) == IDC_VIDEO_FPS_COMBO || LOWORD(wParam) == IDC_VIDEO_SECONDS_COMBO)
+			{
+				const bool is_fps = LOWORD(wParam) == IDC_VIDEO_FPS_COMBO;
+				HWND hCombo = (HWND)lParam;
+				int& value = is_fps ? video_fps : video_seconds;
+				const int vmin = is_fps ? video_fps_min : video_seconds_min;
+				const int vmax = is_fps ? video_fps_max : video_seconds_max;
+				wchar_t text[32] = {};
+				switch (HIWORD(wParam))
+				{
+				case CBN_SELCHANGE:
+				{
+					// Edit text is not updated yet during SELCHANGE, read the selected list item instead
+					const LRESULT sel = SendMessage(hCombo, CB_GETCURSEL, 0, 0);
+					if (sel != CB_ERR && SendMessage(hCombo, CB_GETLBTEXTLEN, sel, 0) < (LRESULT)ARRAYSIZE(text))
+					{
+						SendMessage(hCombo, CB_GETLBTEXT, sel, (LPARAM)text);
+						const int v = _wtoi(text);
+						if (v >= vmin && v <= vmax)
+						{
+							value = v;
+							save_settings();
+						}
+					}
+				}
+				break;
+				case CBN_EDITCHANGE:
+				{
+					// Custom value typed by the user, apply immediately when valid
+					GetWindowText(hCombo, text, ARRAYSIZE(text));
+					const int v = _wtoi(text);
+					if (v >= vmin && v <= vmax)
+						value = v;
+				}
+				break;
+				case CBN_KILLFOCUS:
+				{
+					// Clamp and normalize the displayed text to the effective value
+					GetWindowText(hCombo, text, ARRAYSIZE(text));
+					int v = _wtoi(text);
+					if (text[0] == 0) v = value;
+					if (v < vmin) v = vmin;
+					if (v > vmax) v = vmax;
+					value = v;
+					_snwprintf(text, ARRAYSIZE(text), L"%d", value);
+					SetWindowText(hCombo, text);
+					save_settings();
+				}
+				break;
+				}
+				break;
+			}
 			if (HIWORD(wParam) == BN_CLICKED || HIWORD(wParam) == 1)
 			{
 				switch (LOWORD(wParam))
@@ -4245,22 +4380,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 
 				AppendMenu(hMenu, MF_SEPARATOR, 0, NULL);
 
-				HMENU hVideoMenu = CreatePopupMenu();
-				for (int i = 0; i < ARRAYSIZE(video_presets); ++i)
-				{
-					wchar_t restext[32] = {};
-					_snwprintf(restext, ARRAYSIZE(restext), L"%d fps, %d seconds", video_presets[i].fps, video_presets[i].seconds);
-					UINT flags = MF_STRING;
-					if (video_fps == video_presets[i].fps && video_seconds == video_presets[i].seconds)
-					{
-						flags |= MF_CHECKED;
-					}
-					AppendMenu(hVideoMenu, flags, 4000 + i, restext);
-				}
-				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hVideoMenu, L"Video settings...");
-
-				AppendMenu(hMenu, MF_SEPARATOR, 0, NULL);
-
 				AppendMenu(hMenu, MF_STRING, 8000, L"About...");
 
 				POINT pt;
@@ -4377,15 +4496,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 						selected_gpu_device = gpu_devices[idx].name;
 					}
 				}
-				else if (selection >= 4000) // video preset selection
-				{
-					selection -= 4000;
-					if (selection >= 0 && selection < ARRAYSIZE(video_presets))
-					{
-						video_fps = video_presets[selection].fps;
-						video_seconds = video_presets[selection].seconds;
-					}
-				}
 				else if (selection >= 3000) // resolution selection
 				{
 					resize_fixed = true;
@@ -4442,6 +4552,17 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 			SetBkColor(hdcEdit, RGB(30, 30, 30));
 			static HBRUSH hEditBg = CreateSolidBrush(RGB(30, 30, 30));
 			return (INT_PTR)hEditBg;
+		}
+		break;
+
+		case WM_CTLCOLORSTATIC:
+		case WM_CTLCOLORLISTBOX:
+		{
+			HDC hdcCtl = (HDC)wParam;
+			SetTextColor(hdcCtl, RGB(220, 220, 220));
+			SetBkColor(hdcCtl, RGB(30, 30, 30));
+			static HBRUSH hCtlBg = CreateSolidBrush(RGB(30, 30, 30));
+			return (INT_PTR)hCtlBg;
 		}
 		break;
 
@@ -4559,6 +4680,16 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 
 				DestroyMenu(hMenu);
 
+				if (IsZoomed(hWnd))
+				{
+					// Window size is fixed when maximized: refit the image area to the (possibly changed) bottom layout
+					RECT crc = {};
+					GetClientRect(hWnd, &crc);
+					w2 = crc.right;
+					h2 = crc.bottom - text_height - get_settings_bar_height() - button_height - splitter_thickness - get_ref_container_height();
+					if (h2 < 1) h2 = 1;
+				}
+
 				redraw();
 				return 0;
 			}
@@ -4650,12 +4781,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 			{
 				RECT rc;
 				GetClientRect(hWnd, &rc);
-				int proposed_height = rc.bottom - button_height - mouse_y - (splitter_thickness / 2);
-				if (proposed_height > 40 && proposed_height < (rc.bottom - 100 - button_height - get_ref_container_height()))
+				int proposed_height = rc.bottom - button_height - get_settings_bar_height() - mouse_y - (splitter_thickness / 2);
+				if (proposed_height > 40 && proposed_height < (rc.bottom - 100 - button_height - get_settings_bar_height() - get_ref_container_height()))
 				{
 					text_height = proposed_height;
 					w2 = rc.right;
-					h2 = rc.bottom - text_height - button_height - splitter_thickness - get_ref_container_height();
+					h2 = rc.bottom - text_height - get_settings_bar_height() - button_height - splitter_thickness - get_ref_container_height();
 					redraw();
 				}
 			}
@@ -4697,7 +4828,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 	wcex.hIconSm = LoadIcon(hInstance, MAKEINTRESOURCE(IDI_APPICON));
 	RegisterClassEx(&wcex);
 
-	RECT wr = { 0, 0, w2, h2 + get_ref_container_height() + splitter_thickness + text_height + button_height };
+	RECT wr = { 0, 0, w2, h2 + get_ref_container_height() + splitter_thickness + text_height + get_settings_bar_height() + button_height };
 	DWORD window_style = WS_OVERLAPPEDWINDOW;
 	AdjustWindowRect(&wr, window_style, FALSE);
 	int window_width = wr.right - wr.left;
@@ -4727,6 +4858,37 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 	SendMessage(hBtnRedo, WM_SETFONT, (WPARAM)hIconFont, TRUE);
 	HFONT hGenFont = CreateFont(32, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
 	SendMessage(hBtnGenerate, WM_SETFONT, (WPARAM)hGenFont, TRUE);
+
+	// Video settings bar (visible only in video mode): editable dropdowns for framerate and length
+	hSettingsFont = CreateFont(24, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+	hLblVideoFps = CreateWindow(L"STATIC", L"FPS:", WS_CHILD | SS_LEFT | SS_CENTERIMAGE, 0, 0, 0, 0, window, NULL, hInstance, NULL);
+	hCmbVideoFps = CreateWindow(L"COMBOBOX", NULL, WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN | CBS_AUTOHSCROLL, 0, 0, 100, 300, window, (HMENU)IDC_VIDEO_FPS_COMBO, hInstance, NULL);
+	hLblVideoSeconds = CreateWindow(L"STATIC", L"Seconds:", WS_CHILD | SS_LEFT | SS_CENTERIMAGE, 0, 0, 0, 0, window, NULL, hInstance, NULL);
+	hCmbVideoSeconds = CreateWindow(L"COMBOBOX", NULL, WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN | CBS_AUTOHSCROLL, 0, 0, 100, 300, window, (HMENU)IDC_VIDEO_SECONDS_COMBO, hInstance, NULL);
+	for (HWND ctl : { hLblVideoFps, hCmbVideoFps, hLblVideoSeconds, hCmbVideoSeconds })
+	{
+		SendMessage(ctl, WM_SETFONT, (WPARAM)hSettingsFont, TRUE);
+	}
+	auto init_video_combo = [](HWND hCombo, const int* presets, int count, int value, int max_digits) {
+		wchar_t text[32] = {};
+		for (int i = 0; i < count; ++i)
+		{
+			_snwprintf(text, ARRAYSIZE(text), L"%d", presets[i]);
+			SendMessage(hCombo, CB_ADDSTRING, 0, (LPARAM)text);
+		}
+		SendMessage(hCombo, CB_LIMITTEXT, max_digits, 0);
+		// Only allow digits in the editable part
+		COMBOBOXINFO cbi = {};
+		cbi.cbSize = sizeof(cbi);
+		if (GetComboBoxInfo(hCombo, &cbi) && cbi.hwndItem)
+		{
+			SetWindowLongPtr(cbi.hwndItem, GWL_STYLE, GetWindowLongPtr(cbi.hwndItem, GWL_STYLE) | ES_NUMBER);
+		}
+		_snwprintf(text, ARRAYSIZE(text), L"%d", value);
+		SetWindowText(hCombo, text);
+	};
+	init_video_combo(hCmbVideoFps, video_fps_presets, ARRAYSIZE(video_fps_presets), video_fps, 3);
+	init_video_combo(hCmbVideoSeconds, video_seconds_presets, ARRAYSIZE(video_seconds_presets), video_seconds, 2);
 
 	auto AddToolTip = [](HWND hwndParent, HWND hwndTarget, const wchar_t* text) {
 		static HWND hwndTT = NULL;
@@ -4762,6 +4924,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 	AddToolTip(window, hBtnUndo, L"Previous image");
 	AddToolTip(window, hBtnRedo, L"Next image");
 	AddToolTip(window, hBtnGenerate, L"Generate Image from Prompt (Ctrl+Enter). If there is already an image, it will be used as input to generation");
+	AddToolTip(window, hCmbVideoFps, L"Video framerate (frames per second). Pick a preset or type a custom value (1-120)");
+	AddToolTip(window, hCmbVideoSeconds, L"Video length in seconds. Pick a preset or type a custom value (1-60)");
 
 	update_undo_redo_states();
 
@@ -4821,6 +4985,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 	SetWindowTheme(hBtnRedo, L"DarkMode_Explorer", NULL);
 	SetWindowTheme(hBtnGenerate, L"DarkMode_Explorer", NULL);
 	SetWindowTheme(hEdit, L"DarkMode_Explorer", NULL);
+	SetWindowTheme(hCmbVideoFps, L"DarkMode_CFD", NULL);
+	SetWindowTheme(hCmbVideoSeconds, L"DarkMode_CFD", NULL);
 
 	// keyboard shortcuts
 	ACCEL accels[] = {
