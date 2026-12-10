@@ -3432,6 +3432,189 @@ void save_settings(HWND hWnd = nullptr)
 	}
 }
 
+// Small modal window to enter the generation resolution in pixels.
+// in_out_w / in_out_h: initial values on input, entered values on output. Returns true if user pressed OK with valid values.
+bool show_resolution_dialog(HWND parent, int& in_out_w, int& in_out_h)
+{
+	enum { IDC_RES_WIDTH = 301, IDC_RES_HEIGHT = 302 };
+	static const int res_min = 64, res_max = 8192;
+	struct State
+	{
+		HWND hWidth = nullptr;
+		HWND hHeight = nullptr;
+		bool done = false;
+		bool ok = false;
+		int w = 0, h = 0;
+	};
+	static State* st = nullptr;
+	static bool registered = false;
+	static HBRUSH hDlgBg = CreateSolidBrush(RGB(30, 30, 30));
+
+	if (st != nullptr)
+		return false; // already open
+
+	if (!registered)
+	{
+		WNDCLASSEXW wc = {};
+		wc.cbSize = sizeof(wc);
+		wc.lpfnWndProc = [](HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+			auto close = [hWnd]() {
+				// Re-enable the owner before destroying so activation returns to it
+				EnableWindow(GetWindow(hWnd, GW_OWNER), TRUE);
+				DestroyWindow(hWnd);
+			};
+			switch (msg)
+			{
+			case WM_COMMAND:
+				if (LOWORD(wParam) == IDOK && st)
+				{
+					wchar_t text[32] = {};
+					GetWindowText(st->hWidth, text, ARRAYSIZE(text));
+					const int nw = _wtoi(text);
+					GetWindowText(st->hHeight, text, ARRAYSIZE(text));
+					const int nh = _wtoi(text);
+					if (nw < res_min || nw > res_max || nh < res_min || nh > res_max)
+					{
+						wchar_t msgtext[128] = {};
+						_snwprintf(msgtext, ARRAYSIZE(msgtext), L"Width and height must be between %d and %d pixels.", res_min, res_max);
+						MessageBox(hWnd, msgtext, L"Resolution", MB_OK | MB_ICONWARNING);
+						HWND bad = (nw < res_min || nw > res_max) ? st->hWidth : st->hHeight;
+						SetFocus(bad);
+						SendMessage(bad, EM_SETSEL, 0, -1);
+						return 0;
+					}
+					st->w = nw;
+					st->h = nh;
+					st->ok = true;
+					close();
+					return 0;
+				}
+				if (LOWORD(wParam) == IDCANCEL)
+				{
+					close();
+					return 0;
+				}
+				break;
+			case WM_CLOSE:
+				close();
+				return 0;
+			case WM_DESTROY:
+				if (st) st->done = true;
+				return 0;
+			case WM_CTLCOLORSTATIC:
+			case WM_CTLCOLOREDIT:
+			case WM_CTLCOLORBTN:
+				SetTextColor((HDC)wParam, RGB(220, 220, 220));
+				SetBkColor((HDC)wParam, RGB(30, 30, 30));
+				return (LRESULT)hDlgBg;
+			}
+			return DefWindowProc(hWnd, msg, wParam, lParam);
+		};
+		wc.hInstance = GetModuleHandle(NULL);
+		wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+		wc.hbrBackground = hDlgBg;
+		wc.lpszClassName = L"mini-ai-resolution";
+		RegisterClassExW(&wc);
+		registered = true;
+	}
+
+	State state;
+	st = &state;
+
+	const int client_w = 320, client_h = 172;
+	const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+	const DWORD ex_style = WS_EX_DLGMODALFRAME;
+	RECT wr = { 0, 0, client_w, client_h };
+	AdjustWindowRectEx(&wr, style, FALSE, ex_style);
+	const int win_w = wr.right - wr.left;
+	const int win_h = wr.bottom - wr.top;
+	RECT prc = {};
+	GetWindowRect(parent, &prc);
+	const int x = prc.left + ((prc.right - prc.left) - win_w) / 2;
+	const int y = prc.top + ((prc.bottom - prc.top) - win_h) / 2;
+
+	HINSTANCE hInst = GetModuleHandle(NULL);
+	HWND dlg = CreateWindowEx(ex_style, L"mini-ai-resolution", L"Resolution", style, x, y, win_w, win_h, parent, NULL, hInst, NULL);
+	if (!dlg)
+	{
+		st = nullptr;
+		return false;
+	}
+
+	const int margin = 16, label_w = 120, row_h = 34, btn_w = 100, btn_h = 40;
+	const int edit_x = margin + label_w;
+	const int edit_w = client_w - edit_x - margin;
+	HWND hLblW = CreateWindow(L"STATIC", L"Width (px):", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE, margin, margin, label_w, row_h, dlg, NULL, hInst, NULL);
+	state.hWidth = CreateWindowEx(0, L"EDIT", NULL, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, edit_x, margin, edit_w, row_h, dlg, (HMENU)IDC_RES_WIDTH, hInst, NULL);
+	HWND hLblH = CreateWindow(L"STATIC", L"Height (px):", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE, margin, margin + row_h + 10, label_w, row_h, dlg, NULL, hInst, NULL);
+	state.hHeight = CreateWindowEx(0, L"EDIT", NULL, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, edit_x, margin + row_h + 10, edit_w, row_h, dlg, (HMENU)IDC_RES_HEIGHT, hInst, NULL);
+	const int btn_y = client_h - margin - btn_h;
+	HWND hOk = CreateWindow(L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, client_w - margin - btn_w * 2 - 8, btn_y, btn_w, btn_h, dlg, (HMENU)IDOK, hInst, NULL);
+	HWND hCancel = CreateWindow(L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, client_w - margin - btn_w, btn_y, btn_w, btn_h, dlg, (HMENU)IDCANCEL, hInst, NULL);
+
+	HFONT hFont = CreateFont(24, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+	for (HWND ctl : { hLblW, state.hWidth, hLblH, state.hHeight, hOk, hCancel })
+	{
+		SendMessage(ctl, WM_SETFONT, (WPARAM)hFont, TRUE);
+	}
+	SendMessage(state.hWidth, EM_LIMITTEXT, 4, 0);
+	SendMessage(state.hHeight, EM_LIMITTEXT, 4, 0);
+
+	wchar_t text[32] = {};
+	_snwprintf(text, ARRAYSIZE(text), L"%d", in_out_w);
+	SetWindowText(state.hWidth, text);
+	_snwprintf(text, ARRAYSIZE(text), L"%d", in_out_h);
+	SetWindowText(state.hHeight, text);
+
+	BOOL darkmode = TRUE;
+	DwmSetWindowAttribute(dlg, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkmode, sizeof(darkmode));
+	SetWindowTheme(state.hWidth, L"DarkMode_Explorer", NULL);
+	SetWindowTheme(state.hHeight, L"DarkMode_Explorer", NULL);
+	SetWindowTheme(hOk, L"DarkMode_Explorer", NULL);
+	SetWindowTheme(hCancel, L"DarkMode_Explorer", NULL);
+
+	// Modal: disable owner and run a local message loop until the dialog is closed
+	EnableWindow(parent, FALSE);
+	ShowWindow(dlg, SW_SHOW);
+	SetFocus(state.hWidth);
+	SendMessage(state.hWidth, EM_SETSEL, 0, -1);
+
+	MSG m = {};
+	while (!state.done)
+	{
+		const BOOL r = GetMessage(&m, NULL, 0, 0);
+		if (r == 0)
+		{
+			PostQuitMessage((int)m.wParam); // forward quit to the main loop
+			break;
+		}
+		if (r == -1)
+			break;
+		if (!IsDialogMessage(dlg, &m)) // handles Tab, Enter (OK) and Esc (Cancel)
+		{
+			TranslateMessage(&m);
+			DispatchMessage(&m);
+		}
+	}
+
+	if (IsWindow(dlg))
+	{
+		EnableWindow(parent, TRUE);
+		DestroyWindow(dlg);
+	}
+	EnableWindow(parent, TRUE);
+	SetForegroundWindow(parent);
+	DeleteObject(hFont);
+
+	st = nullptr;
+	if (state.ok)
+	{
+		in_out_w = state.w;
+		in_out_h = state.h;
+	}
+	return state.ok;
+}
+
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR lpCmdLine, _In_ int nCmdShow)
 {
 	_wgetcwd(originalWorkingDir, MAX_PATH); // save original working dir at startup
@@ -4377,6 +4560,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 					}
 					AppendMenu(hMenu, flags, 3000 + i, restext);
 				}
+				AppendMenu(hMenu, MF_STRING, 1107, L"Resolution...");
 
 				AppendMenu(hMenu, MF_SEPARATOR, 0, NULL);
 
@@ -4416,6 +4600,17 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				}
 				else if (selection == 1106) {
 					is_cpu = !is_cpu;
+				}
+				else if (selection == 1107) { // custom resolution
+					int nw = w2, nh = h2;
+					if (show_resolution_dialog(hWnd, nw, nh))
+					{
+						resize_fixed = true;
+						w2 = nw;
+						h2 = nh;
+						redraw();
+						resize_fixed = false;
+					}
 				}
 				else if (selection == 1111) {
 					batch_count = 1;
