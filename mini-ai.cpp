@@ -194,23 +194,20 @@ enum class MODE
 };
 static MODE mode = MODE::IMAGE_GENERATE;
 
+// Values are persisted in the registry. Leave retired model IDs unused.
 enum class IMAGE_MODEL
 {
-	Z_IMAGE_TURBO,
-	Z_IMAGE_BASE,
-	FLUX2_KLEIN_9B,
-	FLUX2_KLEIN_4B,
-	STABLE_DIFFUSION_3_5,
-	QWEN_IMAGE,
-	ERNIE_IMAGE,
+	Z_IMAGE_TURBO = 0,
+	FLUX2_KLEIN_9B = 2,
+	QWEN_IMAGE_2_1 = 5,
+	ERNIE_IMAGE = 6,
 };
 static IMAGE_MODEL image_model = IMAGE_MODEL::Z_IMAGE_TURBO;
 
 enum class EDIT_MODEL
 {
-	FLUX2_KLEIN_9B,
-	FLUX2_KLEIN_4B,
-	QWEN_IMAGE_EDIT,
+	FLUX2_KLEIN_9B = 0,
+	QWEN_IMAGE_2_1 = 2,
 };
 static EDIT_MODEL edit_model = EDIT_MODEL::FLUX2_KLEIN_9B;
 
@@ -1732,7 +1729,11 @@ void generation()
 			seedfile.close();
 		}
 
-		std::string negative_prompt = "ugly, deformed, bad anatomy, extra limbs, poorly drawn hands, missing fingers, blurry, low quality, worst quality, text, watermark, signature, jpeg artifacts";
+		const IMAGE_MODEL active_image_model = mode == MODE::IMAGE_EDIT
+			? (edit_model == EDIT_MODEL::QWEN_IMAGE_2_1 ? IMAGE_MODEL::QWEN_IMAGE_2_1 : IMAGE_MODEL::FLUX2_KLEIN_9B)
+			: image_model;
+		const bool use_omni = mode != MODE::VIDEO && active_image_model == IMAGE_MODEL::QWEN_IMAGE_2_1;
+		std::string negative_prompt = use_omni ? " " : "ugly, deformed, bad anatomy, extra limbs, poorly drawn hands, missing fingers, blurry, low quality, worst quality, text, watermark, signature, jpeg artifacts";
 		wchar_t negative_prompt_path[MAX_PATH] = {};
 		_snwprintf(negative_prompt_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/negative_prompt.txt");
 		std::ifstream negative_prompt_file(negative_prompt_path, std::ios::binary);
@@ -1747,17 +1748,17 @@ void generation()
 			negative_prompt_file.close();
 		}
 
-		static auto EnsureModelExists = [](const wchar_t* url, const wchar_t* fileName) {
-			if (cancel_request.load())
+		bool download_failed = false;
+		auto EnsureModelExists = [&](const wchar_t* url, const wchar_t* fileName, UINT64 expectedSize = 0) {
+			if (cancel_request.load() || download_failed)
 				return;
 			std::error_code ec;
-			if (std::filesystem::exists(fileName, ec))
+			const auto cachedSize = std::filesystem::file_size(fileName, ec);
+			if (!ec && cachedSize && (!expectedSize || cachedSize == expectedSize))
 				return;
-			current_download = fileName;
-			size_t found = current_download.find_last_of(L"/\\");
-			current_download = current_download.substr(found + 1);
-			wchar_t tempFileName[MAX_PATH] = {};
-			_snwprintf(tempFileName, MAX_PATH, L"%s.tmp", fileName);
+
+			current_download = std::filesystem::path(fileName).filename().wstring();
+			const std::wstring tempFileName = std::wstring(fileName) + L".tmp";
 			InvalidateRect(window, NULL, TRUE);
 
 			URL_COMPONENTS uc = {};
@@ -1769,85 +1770,109 @@ void generation()
 			uc.dwUrlPathLength = _countof(path);
 
 			bool success = false;
+			DWORD statusCode = 0;
 			if (WinHttpCrackUrl(url, 0, 0, &uc))
 			{
-				HINTERNET hSession = WinHttpOpen(L"MiniAI", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-				if (hSession)
+				HINTERNET session = WinHttpOpen(L"MiniAI", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+				HINTERNET connection = session ? WinHttpConnect(session, host, uc.nPort, 0) : nullptr;
+				if (connection)
 				{
-					DWORD httpProto = WINHTTP_PROTOCOL_FLAG_HTTP2;
-					WinHttpSetOption(hSession, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &httpProto, sizeof(httpProto));
-					HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
-					if (hConnect)
+					const DWORD flags = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+					std::vector<char> buffer(64 * 1024);
+					for (int attempt = 0; attempt < 4 && !cancel_request.load(); ++attempt)
 					{
-						DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-						HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-						if (hRequest)
+						// Resume only when we know the full size and can verify the server's range.
+						UINT64 offset = std::filesystem::file_size(tempFileName, ec);
+						if (ec || offset >= expectedSize) offset = 0;
+						std::wstring range = L"Range: bytes=" + std::to_wstring(offset) + L"-\r\n";
+						HINTERNET request = WinHttpOpenRequest(connection, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+						if (!request) break;
+						statusCode = 0;
+						DWORD len = sizeof(statusCode);
+						if (WinHttpSendRequest(request, offset ? range.c_str() : nullptr, offset ? (DWORD)range.size() : 0, nullptr, 0, 0, 0) &&
+							WinHttpReceiveResponse(request, nullptr))
 						{
-							if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(hRequest, NULL))
-							{
-								DWORD statusCode = 0;
-								DWORD statusLen = sizeof(statusCode);
-								WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusLen, WINHTTP_NO_HEADER_INDEX);
-								if (statusCode >= 200 && statusCode < 300)
-								{
-									UINT64 dwSize = 0;
-									{
-										wchar_t sizeStr[64] = {};
-										DWORD sizeStrLen = sizeof(sizeStr);
-										if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, sizeStr, &sizeStrLen, WINHTTP_NO_HEADER_INDEX))
-										{
-											dwSize = _wcstoui64(sizeStr, nullptr, 10);
-										}
-									}
-									std::ofstream outFile(tempFileName, std::ios::binary);
-									std::vector<char> buffer(64 * 1024);
-									DWORD bytesRead = 0;
-									UINT64 totalRead = 0;
-									int last_progress = -1;
-									int last_completed_MB = -1;
-									download_total_MB = int(dwSize / (1024ull * 1024ull));
-									download_completed_MB = 0;
-									while (!cancel_request.load() && WinHttpReadData(hRequest, buffer.data(), (DWORD)buffer.size(), &bytesRead) && bytesRead > 0)
-									{
-										outFile.write(buffer.data(), bytesRead);
-										totalRead += bytesRead;
-
-										download_completed_MB = int(totalRead / (1024ull * 1024ull));
-										int current_progress = (dwSize > 0) ? int((double)totalRead / (double)dwSize * 100) : 0;
-										if (current_progress != last_progress || download_completed_MB != last_completed_MB)
-										{
-											progress = current_progress;
-											last_progress = current_progress;
-											last_completed_MB = download_completed_MB;
-											InvalidateRect(window, NULL, FALSE);
-										}
-									}
-									outFile.close();
-									success = (!cancel_request.load() && bytesRead == 0);
-								}
-								else
-								{
-									wchar_t errMsg[256] = {};
-									_snwprintf(errMsg, ARRAYSIZE(errMsg), L"Download failed (HTTP %lu) for:\n%s", statusCode, current_download.c_str());
-									MessageBox(window, errMsg, L"Download Error", MB_OK | MB_ICONERROR);
-								}
-							}
-							else
-							{
-								MessageBox(window, L"Could not connect to URL", L"Download Error", MB_OK | MB_ICONERROR);
-							}
-							WinHttpCloseHandle(hRequest);
+							WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &statusCode, &len, nullptr);
 						}
-						WinHttpCloseHandle(hConnect);
+
+						wchar_t header[128] = {};
+						len = sizeof(header);
+						UINT64 start = 0, end = 0, full = 0;
+						if (statusCode == 200)
+							offset = 0; // Server ignored Range. Restart instead of appending.
+						else if (statusCode != 206 || !offset ||
+							!WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_RANGE, nullptr, header, &len, nullptr) ||
+							swscanf(header, L"bytes %llu-%llu/%llu", &start, &end, &full) != 3 ||
+							start != offset || full != expectedSize || end != full - 1)
+						{
+							WinHttpCloseHandle(request);
+							if (statusCode >= 400 && statusCode < 500) break;
+							continue;
+						}
+
+						len = sizeof(header);
+						UINT64 totalSize = expectedSize;
+						if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH, nullptr, header, &len, nullptr))
+						{
+							const UINT64 length = _wcstoui64(header, nullptr, 10);
+							if (expectedSize && length != expectedSize - offset)
+							{
+								WinHttpCloseHandle(request);
+								break;
+							}
+							totalSize = offset + length;
+						}
+
+						std::ofstream outFile(tempFileName.c_str(), std::ios::binary | (offset ? std::ios::app : std::ios::trunc));
+						UINT64 totalRead = offset;
+						download_total_MB = int(totalSize / (1024ull * 1024ull));
+						download_completed_MB = 0;
+						bool reachedEOF = false;
+						while (outFile && !cancel_request.load())
+						{
+							DWORD bytesRead = 0;
+							if (!WinHttpReadData(request, buffer.data(), (DWORD)buffer.size(), &bytesRead))
+								break;
+							if (!bytesRead)
+							{
+								reachedEOF = true;
+								break;
+							}
+							outFile.write(buffer.data(), bytesRead);
+							totalRead += bytesRead;
+							const int completed = int(totalRead / (1024ull * 1024ull));
+							if (completed != download_completed_MB)
+							{
+								download_completed_MB = completed;
+								progress = totalSize ? int(100.0 * totalRead / totalSize) : 0;
+								InvalidateRect(window, NULL, FALSE);
+							}
+						}
+						WinHttpCloseHandle(request);
+						outFile.close();
+						if (!outFile || cancel_request.load()) break;
+						if (reachedEOF && totalRead && (!totalSize || totalRead == totalSize) &&
+							std::filesystem::file_size(tempFileName, ec) == totalRead && !ec)
+						{
+							success = MoveFileExW(tempFileName.c_str(), fileName, MOVEFILE_REPLACE_EXISTING) != 0;
+							break;
+						}
 					}
-					WinHttpCloseHandle(hSession);
+					WinHttpCloseHandle(connection);
 				}
+				if (session) WinHttpCloseHandle(session);
 			}
-			if (success) {
-				std::filesystem::rename(tempFileName, fileName, ec);
-			}
-			else {
-				std::filesystem::remove(tempFileName, ec); // clean up partial file
+			if (!success)
+			{
+				if (!expectedSize) std::filesystem::remove(tempFileName, ec);
+				if (!cancel_request.load())
+				{
+					download_failed = true;
+					progress_errors += "Download failed or incomplete: " + std::filesystem::path(fileName).filename().string();
+					if (statusCode) progress_errors += " (HTTP " + std::to_string(statusCode) + ")";
+					progress_errors += ". Please retry generation.\n";
+					append_error_log(progress_errors.c_str());
+				}
 			}
 			current_download.clear();
 			progress = 0;
@@ -2077,7 +2102,7 @@ void generation()
 			llama_context_params ctx_params = llama_context_default_params();
 			ctx_params.n_ctx = 8192;
 
-			llama_model* model = llama_model_load_from_file(u8_model_path, model_params);
+			llama_model* model = (download_failed || cancel_request.load()) ? nullptr : llama_model_load_from_file(u8_model_path, model_params);
 			if (model != nullptr && !cancel_request.load())
 			{
 				llama_context* ctx = llama_init_from_model(model, ctx_params);
@@ -2217,7 +2242,7 @@ void generation()
 						mtmd_params.progress_callback = my_llama_progress_callback;
 						mtmd_params.image_min_tokens = -1;
 
-						mtmd_context* ctx_mtmd = mtmd_init_from_file(u8_mmproj_path, model, mtmd_params);
+						mtmd_context* ctx_mtmd = (download_failed || cancel_request.load()) ? nullptr : mtmd_init_from_file(u8_mmproj_path, model, mtmd_params);
 						if (ctx_mtmd != nullptr && !cancel_request.load())
 						{
 							std::vector<unsigned char*> datas;
@@ -2488,7 +2513,7 @@ void generation()
 							const int64_t fw = pctx->tensor_dim(frame, 1);
 							const int64_t fh = pctx->tensor_dim(frame, 2);
 							const uint8_t* fdata = (const uint8_t*)pctx->tensor_data(frame);
-							if (fdata && fc == 3 && fw > 0 && fh > 0)
+							if (fdata && (fc == 3 || fc == 4) && fw > 0 && fh > 0)
 							{
 								EnterCriticalSection(&image_cs);
 								w = (int)fw;
@@ -2501,7 +2526,10 @@ void generation()
 								rgba = (unsigned char*)malloc((size_t)w * h * 4);
 								if (rgba)
 								{
-									rgb2rgba(fdata, rgba, w, h);
+									if (fc == 4)
+										memcpy(rgba, fdata, (size_t)w * h * 4);
+									else
+										rgb2rgba(fdata, rgba, w, h);
 								}
 								LeaveCriticalSection(&image_cs);
 								if (window) PostMessage(window, WM_APP + 4, 0, 0);
@@ -2520,8 +2548,6 @@ void generation()
 			wchar_t diffusion_model_path[MAX_PATH] = {};
 			wchar_t llm_vision_model_path[MAX_PATH] = {};
 			wchar_t clip_vision_model_path[MAX_PATH] = {};
-			wchar_t clip_l_model_path[MAX_PATH] = {};
-			wchar_t clip_g_model_path[MAX_PATH] = {};
 			wchar_t embeddings_connectors_path[MAX_PATH] = {};
 
 			if (mode == MODE::VIDEO)
@@ -2605,7 +2631,7 @@ void generation()
 					}
 				}
 			}
-			else if (image_model == IMAGE_MODEL::FLUX2_KLEIN_9B || (mode == MODE::IMAGE_EDIT && edit_model == EDIT_MODEL::FLUX2_KLEIN_9B))
+			else if (active_image_model == IMAGE_MODEL::FLUX2_KLEIN_9B)
 			{
 				// Flux 2 Klein 9B
 				_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/flux2-vae.safetensors");
@@ -2616,40 +2642,23 @@ void generation()
 				EnsureModelExists(L"https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf?download=true", text_encoder_path);
 				EnsureModelExists(L"https://huggingface.co/unsloth/FLUX.2-klein-9B-GGUF/resolve/main/flux-2-klein-9b-Q4_K_M.gguf?download=true", diffusion_model_path);
 			}
-			else if (image_model == IMAGE_MODEL::FLUX2_KLEIN_4B || (mode == MODE::IMAGE_EDIT && edit_model == EDIT_MODEL::FLUX2_KLEIN_4B))
+			else if (use_omni)
 			{
-				// Flux 2 Klein 4B
-				_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/flux2-vae.safetensors");
-				_snwprintf(text_encoder_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen3-4B-Q4_K_M.gguf");
-				_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/flux-2-klein-4b-Q4_0.gguf");
+				_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/qwen_image_2.1_vae_bf16.safetensors");
+				_snwprintf(text_encoder_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen3VL-8B-Instruct-Q4_K_M.gguf");
+				_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/qwen-image-2.1-step90000-Q4_K_M.gguf");
 
-				EnsureModelExists(L"https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors?download=true", vae_path);
-				EnsureModelExists(L"https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf?download=true", text_encoder_path);
-				EnsureModelExists(L"https://huggingface.co/leejet/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q4_0.gguf?download=true", diffusion_model_path);
-			}
-			else if (image_model == IMAGE_MODEL::QWEN_IMAGE || (mode == MODE::IMAGE_EDIT && edit_model == EDIT_MODEL::QWEN_IMAGE_EDIT))
-			{
-				// Qwen Image
-				_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen_Image-VAE.safetensors");
-				_snwprintf(text_encoder_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf");
-
-				EnsureModelExists(L"https://huggingface.co/QuantStack/Qwen-Image-GGUF/resolve/main/VAE/Qwen_Image-VAE.safetensors?download=true", vae_path);
-				EnsureModelExists(L"https://huggingface.co/unsloth/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf?download=true", text_encoder_path);
+				EnsureModelExists(L"https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors?download=true", vae_path, 675509688ULL);
+				EnsureModelExists(L"https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf?download=true", text_encoder_path, 5027784800ULL);
+				EnsureModelExists(L"https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized/resolve/main/qwen-image-2.1-step90000-Q4_K_M.gguf?download=true", diffusion_model_path, 4474346272ULL);
 
 				if (mode == MODE::IMAGE_EDIT)
 				{
-					_snwprintf(llm_vision_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen2.5-VL-7B-Instruct-mmproj-BF16.gguf");
-					_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen_Image_Edit-Q4_K_M.gguf");
-					EnsureModelExists(L"https://huggingface.co/QuantStack/Qwen-Image-Edit-GGUF/resolve/main/mmproj/Qwen2.5-VL-7B-Instruct-mmproj-BF16.gguf?download=true", llm_vision_model_path);
-					EnsureModelExists(L"https://huggingface.co/QuantStack/Qwen-Image-Edit-GGUF/resolve/main/Qwen_Image_Edit-Q4_K_M.gguf?download=true", diffusion_model_path);
-				}
-				else
-				{
-					_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen_Image-Q4_K_M.gguf");
-					EnsureModelExists(L"https://huggingface.co/QuantStack/Qwen-Image-GGUF/resolve/main/Qwen_Image-Q4_K_M.gguf?download=true", diffusion_model_path);
+					_snwprintf(llm_vision_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/mmproj-Qwen3VL-8B-Instruct-F16.gguf");
+					EnsureModelExists(L"https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-F16.gguf?download=true", llm_vision_model_path, 1159029824ULL);
 				}
 			}
-			else if (image_model == IMAGE_MODEL::Z_IMAGE_TURBO)
+			else if (active_image_model == IMAGE_MODEL::Z_IMAGE_TURBO)
 			{
 				// Z-image Turbo
 				_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/ae.safetensors");
@@ -2660,18 +2669,7 @@ void generation()
 				EnsureModelExists(L"https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf?download=true", text_encoder_path);
 				EnsureModelExists(L"https://huggingface.co/leejet/Z-Image-Turbo-GGUF/resolve/main/z_image_turbo-Q4_K.gguf?download=true", diffusion_model_path);
 			}
-			else if (image_model == IMAGE_MODEL::Z_IMAGE_BASE)
-			{
-				// Z-image Base
-				_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/ae.safetensors");
-				_snwprintf(text_encoder_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf");
-				_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/z-image-Q4_K_M.gguf");
-
-				EnsureModelExists(L"https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/vae/ae.safetensors?download=true", vae_path);
-				EnsureModelExists(L"https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf?download=true", text_encoder_path);
-				EnsureModelExists(L"https://huggingface.co/unsloth/Z-Image-GGUF/resolve/main/z-image-Q4_K_M.gguf?download=true", diffusion_model_path);
-			}
-			else if (image_model == IMAGE_MODEL::ERNIE_IMAGE)
+			else if (active_image_model == IMAGE_MODEL::ERNIE_IMAGE)
 			{
 				// Ernie-image
 				_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/flux2-vae.safetensors");
@@ -2684,21 +2682,6 @@ void generation()
 				EnsureModelExists(L"https://huggingface.co/unsloth/Ministral-3-3B-Instruct-2512-GGUF/resolve/main/mmproj-BF16.gguf?download=true", llm_vision_model_path);
 				EnsureModelExists(L"https://huggingface.co/unsloth/ERNIE-Image-Turbo-GGUF/resolve/main/ernie-image-turbo-Q4_K_M.gguf?download=true", diffusion_model_path);
 			}
-			else if (image_model == IMAGE_MODEL::STABLE_DIFFUSION_3_5)
-			{
-				// Stable Diffusion 3.5 large
-				_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/sd3.5_large-vae.safetensors");
-				_snwprintf(clip_l_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/clip_l.safetensors");
-				_snwprintf(clip_g_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/clip_g.safetensors");
-				_snwprintf(t5xxl_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/t5xxl_fp8_e4m3fn.safetensors");
-				_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/sd3.5_large-q4_1.gguf");
-
-				EnsureModelExists(L"https://huggingface.co/calcuis/sd3.5-large-gguf/resolve/main/diffusion_pytorch_model.safetensors?download=true", vae_path);
-				EnsureModelExists(L"https://huggingface.co/calcuis/sd3.5-large-gguf/resolve/main/clip_l.safetensors?download=true", clip_l_model_path);
-				EnsureModelExists(L"https://huggingface.co/calcuis/sd3.5-large-gguf/resolve/main/clip_g.safetensors?download=true", clip_g_model_path);
-				EnsureModelExists(L"https://huggingface.co/calcuis/sd3.5-large-gguf/resolve/main/t5xxl_fp8_e4m3fn.safetensors?download=true", t5xxl_path);
-				EnsureModelExists(L"https://huggingface.co/calcuis/sd3.5-large-gguf/resolve/main/sd3.5_large-q4_1.gguf?download=true", diffusion_model_path);
-			}
 
 			char u8_vae_path[MAX_PATH] = {};
 			char u8_audio_vae_path[MAX_PATH] = {};
@@ -2707,8 +2690,6 @@ void generation()
 			char u8_diffusion_model_path[MAX_PATH] = {};
 			char u8_llm_vision_model_path[MAX_PATH] = {};
 			char u8_clip_vision_model_path[MAX_PATH] = {};
-			char u8_clip_l_model_path[MAX_PATH] = {};
-			char u8_clip_g_model_path[MAX_PATH] = {};
 			char u8_embeddings_connectors_path[MAX_PATH] = {};
 
 			WideCharToMultiByte(CP_UTF8, 0, vae_path, -1, u8_vae_path, MAX_PATH, nullptr, nullptr);
@@ -2718,8 +2699,6 @@ void generation()
 			WideCharToMultiByte(CP_UTF8, 0, diffusion_model_path, -1, u8_diffusion_model_path, MAX_PATH, nullptr, nullptr);
 			WideCharToMultiByte(CP_UTF8, 0, llm_vision_model_path, -1, u8_llm_vision_model_path, MAX_PATH, nullptr, nullptr);
 			WideCharToMultiByte(CP_UTF8, 0, clip_vision_model_path, -1, u8_clip_vision_model_path, MAX_PATH, nullptr, nullptr);
-			WideCharToMultiByte(CP_UTF8, 0, clip_l_model_path, -1, u8_clip_l_model_path, MAX_PATH, nullptr, nullptr);
-			WideCharToMultiByte(CP_UTF8, 0, clip_g_model_path, -1, u8_clip_g_model_path, MAX_PATH, nullptr, nullptr);
 			WideCharToMultiByte(CP_UTF8, 0, embeddings_connectors_path, -1, u8_embeddings_connectors_path, MAX_PATH, nullptr, nullptr);
 
 			sd_ctx_opt_t* ctx_opt = sd_ctx_opt_create();
@@ -2730,8 +2709,6 @@ void generation()
 			if (u8_diffusion_model_path[0]) sd_opt_set_string(ctx_opt, "diffusion_model_path", u8_diffusion_model_path);
 			if (u8_llm_vision_model_path[0]) sd_opt_set_string(ctx_opt, "llm_vision_path", u8_llm_vision_model_path);
 			if (u8_clip_vision_model_path[0]) sd_opt_set_string(ctx_opt, "clip_vision_path", u8_clip_vision_model_path);
-			if (u8_clip_l_model_path[0]) sd_opt_set_string(ctx_opt, "clip_l_path", u8_clip_l_model_path);
-			if (u8_clip_g_model_path[0]) sd_opt_set_string(ctx_opt, "clip_g_path", u8_clip_g_model_path);
 			if (u8_embeddings_connectors_path[0]) sd_opt_set_string(ctx_opt, "embeddings_connectors_path", u8_embeddings_connectors_path);
 			sd_opt_set_string(ctx_opt, "wtype", "auto");
 			sd_opt_set_int(ctx_opt, "n_threads", -1);
@@ -2777,7 +2754,7 @@ void generation()
 				sd_opt_set_string(ctx_opt, "params_backend", "*=cpu"); // --offload-to-cpu param in the command line tool, allows larger models in small vram by offloading model to CPU RAM, but can still use the GPU for generation
 			}
 
-			sd_status_t ctx_status = sd_ctx_create(ctx_opt, &sd_ctx);
+			sd_status_t ctx_status = (download_failed || cancel_request.load()) ? SD_STATUS_CANCELLED : sd_ctx_create(ctx_opt, &sd_ctx);
 			sd_opt_free(ctx_opt);
 			if (ctx_status == SD_STATUS_OK && sd_ctx != nullptr)
 			{
@@ -3211,8 +3188,9 @@ void generation()
 				else
 				{
 					sd_img_gen_opt_t* img_opt = sd_img_gen_opt_create();
-					sd_opt_set_int(img_opt, "width", w2);
-					sd_opt_set_int(img_opt, "height", h2);
+					// Qwen Image 2.1 requires multiples of 32 even for custom window sizes.
+					sd_opt_set_int(img_opt, "width", use_omni ? (w2 + 31) / 32 * 32 : w2);
+					sd_opt_set_int(img_opt, "height", use_omni ? (h2 + 31) / 32 * 32 : h2);
 					sd_opt_set_int(img_opt, "seed", seed);
 					sd_opt_set_float(img_opt, "strength", 1.0);
 					sd_opt_set_int(img_opt, "batch_count", batch_count);
@@ -3223,39 +3201,25 @@ void generation()
 					sd_opt_set_string(img_opt, "sample.method", "euler");
 					sd_opt_set_float(img_opt, "sample.guidance.txt_cfg", 1.0);
 
-					if (image_model == IMAGE_MODEL::FLUX2_KLEIN_9B || (mode == MODE::IMAGE_EDIT && edit_model == EDIT_MODEL::FLUX2_KLEIN_9B))
+					if (active_image_model == IMAGE_MODEL::FLUX2_KLEIN_9B)
 					{
 						sd_opt_set_string(img_opt, "sample.scheduler", "flux2");
 						sd_opt_set_int(img_opt, "sample.steps", 4);
 					}
-					else if (image_model == IMAGE_MODEL::FLUX2_KLEIN_4B || (mode == MODE::IMAGE_EDIT && edit_model == EDIT_MODEL::FLUX2_KLEIN_4B))
+					else if (use_omni)
 					{
-						sd_opt_set_string(img_opt, "sample.scheduler", "flux2");
-						sd_opt_set_int(img_opt, "sample.steps", 4);
+						sd_opt_set_string(img_opt, "sample.method", "er_sde");
+						sd_opt_set_string(img_opt, "sample.scheduler", "simple");
+						sd_opt_set_int(img_opt, "sample.steps", 35);
+						sd_opt_set_float(img_opt, "sample.guidance.txt_cfg", 5.0);
 					}
-					else if (image_model == IMAGE_MODEL::QWEN_IMAGE || (mode == MODE::IMAGE_EDIT && edit_model == EDIT_MODEL::QWEN_IMAGE_EDIT))
-					{
-						sd_opt_set_int(img_opt, "sample.steps", 20);
-						sd_opt_set_float(img_opt, "sample.guidance.txt_cfg", 4.0);
-						sd_opt_set_float(img_opt, "sample.flow_shift", 3.0);
-					}
-					else if (image_model == IMAGE_MODEL::Z_IMAGE_TURBO)
+					else if (active_image_model == IMAGE_MODEL::Z_IMAGE_TURBO)
 					{
 						sd_opt_set_int(img_opt, "sample.steps", 9);
 					}
-					else if (image_model == IMAGE_MODEL::Z_IMAGE_BASE)
-					{
-						sd_opt_set_int(img_opt, "sample.steps", 20);
-						sd_opt_set_float(img_opt, "sample.guidance.txt_cfg", 4.0);
-					}
-					else if (image_model == IMAGE_MODEL::ERNIE_IMAGE)
+					else if (active_image_model == IMAGE_MODEL::ERNIE_IMAGE)
 					{
 						sd_opt_set_int(img_opt, "sample.steps", 8);
-					}
-					else if (image_model == IMAGE_MODEL::STABLE_DIFFUSION_3_5)
-					{
-						sd_opt_set_int(img_opt, "sample.steps", 28);
-						sd_opt_set_float(img_opt, "sample.guidance.txt_cfg", 4.5);
 					}
 
 					std::vector<RefImageRGB> sd_reference_images;
@@ -3314,9 +3278,10 @@ void generation()
 							const sd_tensor_t* image = sd_result_get_image(img_result, (size_t)batch_index);
 							if (!image) continue;
 							const uint8_t* idata = (const uint8_t*)sd_tensor_data(image);
+							const int channels = (int)sd_tensor_dim(image, 0);
 							const int iw = (int)sd_tensor_dim(image, 1);
 							const int ih = (int)sd_tensor_dim(image, 2);
-							if (idata && iw > 0 && ih > 0)
+							if (idata && (channels == 3 || channels == 4) && iw > 0 && ih > 0)
 							{
 								EnterCriticalSection(&image_cs);
 								w = iw;
@@ -3327,7 +3292,10 @@ void generation()
 									rgba = nullptr;
 								}
 								rgba = (unsigned char*)malloc((size_t)w * h * 4);
-								rgb2rgba(idata, rgba, w, h);
+								if (channels == 4)
+									memcpy(rgba, idata, (size_t)w * h * 4);
+								else
+									rgb2rgba(idata, rgba, w, h);
 								LeaveCriticalSection(&image_cs);
 								push_history(rgba, w, h, true, batch_index); // save output!
 							}
@@ -3649,9 +3617,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				is_cpu = val != 0;
 			if (read_dword(L"Mode", val) && val <= (DWORD)MODE::VIDEO)
 				mode = (MODE)val;
-			if (read_dword(L"ImageModel", val) && val <= (DWORD)IMAGE_MODEL::ERNIE_IMAGE)
+			if (read_dword(L"ImageModel", val) &&
+				(val == (DWORD)IMAGE_MODEL::Z_IMAGE_TURBO || val == (DWORD)IMAGE_MODEL::FLUX2_KLEIN_9B ||
+				 val == (DWORD)IMAGE_MODEL::QWEN_IMAGE_2_1 || val == (DWORD)IMAGE_MODEL::ERNIE_IMAGE))
 				image_model = (IMAGE_MODEL)val;
-			if (read_dword(L"EditModel", val) && val <= (DWORD)EDIT_MODEL::QWEN_IMAGE_EDIT)
+			if (read_dword(L"EditModel", val) &&
+				(val == (DWORD)EDIT_MODEL::FLUX2_KLEIN_9B || val == (DWORD)EDIT_MODEL::QWEN_IMAGE_2_1))
 				edit_model = (EDIT_MODEL)val;
 			if (read_dword(L"TextModel", val) && val <= (DWORD)TEXT_MODEL::GEMMA_4)
 				text_model = (TEXT_MODEL)val;
@@ -4501,23 +4472,19 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 
 				HMENU hImageModelMenu = CreatePopupMenu();
 				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::Z_IMAGE_TURBO ? MF_CHECKED : 0), 1200, L"Z-Image Turbo");
-				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::Z_IMAGE_BASE ? MF_CHECKED : 0), 1201, L"Z-Image Base");
-				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::FLUX2_KLEIN_9B ? MF_CHECKED : 0), 1210, L"Flux 2 Klein 9B");
-				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::FLUX2_KLEIN_4B ? MF_CHECKED : 0), 1211, L"Flux 2 Klein 4B");
-				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::STABLE_DIFFUSION_3_5 ? MF_CHECKED : 0), 1220, L"Stable Diffusion 3.5");
-				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::QWEN_IMAGE ? MF_CHECKED : 0), 1230, L"Qwen image");
+				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::FLUX2_KLEIN_9B ? MF_CHECKED : 0), 1210, L"Flux 2 Klein");
+				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::QWEN_IMAGE_2_1 ? MF_CHECKED : 0), 1230, L"Qwen Image 2.1");
 				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::ERNIE_IMAGE ? MF_CHECKED : 0), 1240, L"Ernie image");
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hImageModelMenu, L"Image generation model...");
 
 				HMENU hEditModelMenu = CreatePopupMenu();
-				AppendMenu(hEditModelMenu, MF_STRING | (edit_model == EDIT_MODEL::FLUX2_KLEIN_9B ? MF_CHECKED : 0), 1500, L"Flux 2 Klein 9B");
-				AppendMenu(hEditModelMenu, MF_STRING | (edit_model == EDIT_MODEL::FLUX2_KLEIN_4B ? MF_CHECKED : 0), 1501, L"Flux 2 Klein 4B");
-				AppendMenu(hEditModelMenu, MF_STRING | (edit_model == EDIT_MODEL::QWEN_IMAGE_EDIT ? MF_CHECKED : 0), 1510, L"Qwen image edit");
+				AppendMenu(hEditModelMenu, MF_STRING | (edit_model == EDIT_MODEL::FLUX2_KLEIN_9B ? MF_CHECKED : 0), 1500, L"Flux 2 Klein");
+				AppendMenu(hEditModelMenu, MF_STRING | (edit_model == EDIT_MODEL::QWEN_IMAGE_2_1 ? MF_CHECKED : 0), 1510, L"Qwen Image 2.1");
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hEditModelMenu, L"Image edit model...");
 
 				HMENU hTextModelMenu = CreatePopupMenu();
 				AppendMenu(hTextModelMenu, MF_STRING | (text_model == TEXT_MODEL::QWEN_3_VL ? MF_CHECKED : 0), 1300, L"Qwen 3 VL");
-				AppendMenu(hTextModelMenu, MF_STRING | (text_model == TEXT_MODEL::QWEN_3_8 ? MF_CHECKED : 0), 1301, L"Qwen 3.8 27B");
+				AppendMenu(hTextModelMenu, MF_STRING | (text_model == TEXT_MODEL::QWEN_3_8 ? MF_CHECKED : 0), 1301, L"Qwen 3.8");
 				AppendMenu(hTextModelMenu, MF_STRING | (text_model == TEXT_MODEL::GEMMA_4 ? MF_CHECKED : 0), 1310, L"Gemma 4");
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hTextModelMenu, L"Text generation model...");
 
@@ -4627,20 +4594,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				else if (selection == 1200) {
 					image_model = IMAGE_MODEL::Z_IMAGE_TURBO;
 				}
-				else if (selection == 1201) {
-					image_model = IMAGE_MODEL::Z_IMAGE_BASE;
-				}
 				else if (selection == 1210) {
 					image_model = IMAGE_MODEL::FLUX2_KLEIN_9B;
 				}
-				else if (selection == 1211) {
-					image_model = IMAGE_MODEL::FLUX2_KLEIN_4B;
-				}
-				else if (selection == 1220) {
-					image_model = IMAGE_MODEL::STABLE_DIFFUSION_3_5;
-				}
 				else if (selection == 1230) {
-					image_model = IMAGE_MODEL::QWEN_IMAGE;
+					image_model = IMAGE_MODEL::QWEN_IMAGE_2_1;
 				}
 				else if (selection == 1240) {
 					image_model = IMAGE_MODEL::ERNIE_IMAGE;
@@ -4669,11 +4627,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				else if (selection == 1500) {
 					edit_model = EDIT_MODEL::FLUX2_KLEIN_9B;
 				}
-				else if (selection == 1501) {
-					edit_model = EDIT_MODEL::FLUX2_KLEIN_4B;
-				}
 				else if (selection == 1510) {
-					edit_model = EDIT_MODEL::QWEN_IMAGE_EDIT;
+					edit_model = EDIT_MODEL::QWEN_IMAGE_2_1;
 				}
 				else if (selection == 8000) // about
 				{
