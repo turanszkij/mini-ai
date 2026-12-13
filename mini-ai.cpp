@@ -35,6 +35,8 @@
 
 #include <thread>
 #include <string>
+#include <string_view>
+#include <cwctype>
 #include <cstring>
 #include <fstream>
 #include <atomic>
@@ -108,16 +110,12 @@ static const int button_height = 45; // height of all the buttons on the bottom 
 static const int splitter_thickness = 8; // image/textbox separator thickness
 static const int reference_image_area_height = 120; // fixed height area for reference images
 static bool is_dragging = false; // separator dragging
-static std::atomic<int> progress{0}; // progress of current processing task
-static int download_total_MB = 0; // current total model download size megabytes
-static int download_completed_MB = 0; // current model download completed megabytes
 static bool offload_to_cpu = false; // keep parameters offloaded to CPU (can help with out of memory)
 static bool is_text_encode_cpu = false; // cpu or gpu execution preference for text encode phase (can help with out of memory)
 static bool is_cpu = false; // cpu or gpu execution preference
 static bool resize_fixed = false; // fix for WM_SIZE overriding a resize operation
 static std::atomic_bool is_generating{ false }; // true when background thread is running generation task
 static std::atomic_bool cancel_request{ false }; // true when user pushed STOP button and background generation task should be cancelled before it finishes
-static std::wstring current_download; // if model is downloading, this is printed to feedback text
 static std::string progress_errors; // errors while generation is running are collected here but not presented to user yet
 static std::string final_errors; // if generation fails then the errors wil be copied here and shown to user
 static CRITICAL_SECTION log_cs;
@@ -197,6 +195,15 @@ enum class MODE
 	VIDEO,
 };
 static MODE mode = MODE::IMAGE_GENERATE;
+static int image_preview_interval = 2;
+static int video_preview_interval = 0;
+static constexpr struct {
+	int interval;
+	const wchar_t* label;
+} preview_choices[] = {
+	{ 0, L"Disabled" }, { 1, L"Every step" }, { 2, L"Every 2 steps" },
+	{ 5, L"Every 5 steps" }, { 10, L"Every 10 steps" }
+};
 
 // Values are persisted in the registry. Leave retired model IDs unused.
 enum class IMAGE_MODEL
@@ -973,15 +980,94 @@ static VIDEO_MODEL video_request_model()
 	return video_model;
 }
 
+// Publish the counter and label together. SD callback strings are borrowed
+// only for the duration of the callback, and painting runs on the UI thread.
+struct GenerationProgress
+{
+	int percent = -1; // unknown total
+	std::wstring label;
+	bool downloading = false;
+};
+static std::mutex progress_mutex;
+static GenerationProgress generation_progress;
+
+static GenerationProgress current_progress()
+{
+	std::lock_guard lock(progress_mutex);
+	return generation_progress;
+}
+
+static void set_progress(std::wstring label, int percent = -1, bool downloading = false)
+{
+	{
+		std::lock_guard lock(progress_mutex);
+		if (generation_progress.percent == percent && generation_progress.label == label &&
+			generation_progress.downloading == downloading) return;
+		generation_progress = { percent, std::move(label), downloading };
+	}
+	if (window) InvalidateRect(window, nullptr, FALSE);
+}
+
+static std::wstring progress_text(const char* text)
+{
+	if (!text || !*text) return {};
+	int count = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
+	if (count <= 1) return {};
+	std::wstring value(count, 0);
+	MultiByteToWideChar(CP_UTF8, 0, text, -1, value.data(), count);
+	value.pop_back();
+	std::replace(value.begin(), value.end(), L'_', L' ');
+	return value;
+}
+
+static void report_sd_progress(const sd_generation_progress_t& p)
+{
+	const std::string_view stage = p.stage ? p.stage : "";
+	std::wstring label;
+	if (stage == "sampling") {
+		label = L"Sampling";
+		auto sample = static_cast<const sd_sampling_progress_t*>(p.stage_data);
+		if (sample && sample->sample_pass > 1)
+			label += L" \u00b7 Pass " + std::to_wstring(sample->sample_pass);
+	}
+	else if (stage == "loading") label = L"Loading weights";
+	else if (stage == "preparing") label = L"Preparing model";
+	else if (stage == "executing") label = L"Running model";
+	else if (stage == "encode_prompt") label = L"Encoding prompt";
+	else if (stage == "vae_encode") label = L"Encoding input";
+	else if (stage == "vae_decode") label = L"Decoding output";
+	else if (stage == "audio_vae_encode") label = L"Encoding audio";
+	else if (stage == "audio_vae_decode" || stage == "audio_decode") label = L"Decoding audio";
+	else if (stage == "tiling") label = L"Processing tiles";
+	else {
+		label = progress_text(p.stage);
+		if (label.empty()) label = L"Generating";
+		else label[0] = towupper(label[0]);
+	}
+
+	int percent = -1;
+	if (p.total > 0) {
+		const auto done = std::clamp<int64_t>(p.completed, 0, p.total);
+		percent = int(100.0 * done / p.total);
+		label += L" \u00b7 " + std::to_wstring(done) + L"/" + std::to_wstring(p.total);
+		if (stage == "sampling") label += L" steps";
+		else if (stage != "tiling" && p.unit && *p.unit) label += L" " + progress_text(p.unit);
+	}
+	if (p.detail && *p.detail && stage != p.detail)
+		label += L" \u00b7 " + progress_text(p.detail);
+	set_progress(std::move(label), percent);
+}
+
 void redraw()
 {
 	wchar_t mem_status[128] = {};
 	get_memory_status_string(mem_status, 128);
 
 	wchar_t text[1024] = {};
-	if (is_generating.load())
+	const int percent = current_progress().percent;
+	if (is_generating.load() && percent >= 0)
 	{
-		_snwprintf(text, sizeof(text) / sizeof(wchar_t), L"mini-ai %dx%dpx (%d%%) | %s", w2, h2, progress.load(), mem_status);
+		_snwprintf(text, ARRAYSIZE(text), L"mini-ai %dx%dpx (%d%%) | %s", w2, h2, percent, mem_status);
 	}
 	else
 	{
@@ -2024,15 +2110,17 @@ void generation()
 	const std::wstring source = mode == MODE::VIDEO && has_video ? current_video_path : L"";
 	const VIDEO_MODEL requestModel = video_request_model();
 	const bool useCanvasImage = mode == MODE::VIDEO && !has_video && rgba != nullptr;
+	set_progress(L"Preparing generation");
 	is_generating.store(true);
 	clear_video_player();
 	std::thread worker([source, fps = video_fps, seconds = video_seconds,
+		preview_interval = mode == MODE::VIDEO ? video_preview_interval : image_preview_interval,
 		canvasWidth = w2, canvasHeight = h2, video_model = requestModel, useCanvasImage, mode = mode] {
 		// Restore the stopped source on cancellation or failure, including early exits.
 		struct Completion {
 			std::wstring video;
 			~Completion() {
-				progress = 0;
+				set_progress({});
 				cancel_request.store(false);
 				if (!video.empty() && window) {
 					auto copy = _wcsdup(video.c_str());
@@ -2100,7 +2188,8 @@ void generation()
 			if (!ec && cachedSize && (!expectedSize || cachedSize == expectedSize))
 				return;
 
-			current_download = std::filesystem::path(fileName).filename().wstring();
+			const auto filename = std::filesystem::path(fileName).filename().wstring();
+			set_progress(L"Downloading model\n" + filename, -1, true);
 			const std::wstring tempFileName = std::wstring(fileName) + L".tmp";
 			InvalidateRect(window, NULL, TRUE);
 
@@ -2168,8 +2257,8 @@ void generation()
 
 						std::ofstream outFile(tempFileName.c_str(), std::ios::binary | (offset ? std::ios::app : std::ios::trunc));
 						UINT64 totalRead = offset;
-						download_total_MB = int(totalSize / (1024ull * 1024ull));
-						download_completed_MB = 0;
+						const int download_total_MB = int(totalSize / (1024ull * 1024ull));
+						int download_completed_MB = -1;
 						bool reachedEOF = false;
 						while (outFile && !cancel_request.load())
 						{
@@ -2187,8 +2276,10 @@ void generation()
 							if (completed != download_completed_MB)
 							{
 								download_completed_MB = completed;
-								progress = totalSize ? int(100.0 * totalRead / totalSize) : 0;
-								InvalidateRect(window, NULL, FALSE);
+								const int percent = totalSize ? int(100.0 * totalRead / totalSize) : 0;
+								wchar_t status[128];
+								swprintf_s(status, L"Downloading model: %d%% (%d MB / %d MB)\n", percent, completed, download_total_MB);
+								set_progress(status + filename, percent, true);
 							}
 						}
 						WinHttpCloseHandle(request);
@@ -2217,10 +2308,7 @@ void generation()
 					append_error_log(progress_errors.c_str());
 				}
 			}
-			current_download.clear();
-			progress = 0;
-			download_total_MB = 0;
-			download_completed_MB = 0;
+			set_progress(L"Preparing model");
 			InvalidateRect(window, NULL, TRUE);
 		};
 
@@ -2361,8 +2449,7 @@ void generation()
 				OutputDebugString(wstr.c_str());
 			};
 			static auto my_llama_progress_callback = [](float in_progress, void* user_data) {
-				progress = int(in_progress * 100);
-				redraw();
+				set_progress(L"Loading model", int(in_progress * 100));
 				return true;
 			};
 			static auto post_description = [](std::string result_text) {
@@ -2445,14 +2532,17 @@ void generation()
 			llama_context_params ctx_params = llama_context_default_params();
 			ctx_params.n_ctx = 8192;
 
+			set_progress(L"Loading model");
 			llama_model* model = (download_failed || cancel_request.load()) ? nullptr : llama_model_load_from_file(u8_model_path, model_params);
 			if (model != nullptr && !cancel_request.load())
 			{
+				set_progress(L"Processing prompt");
 				llama_context* ctx = llama_init_from_model(model, ctx_params);
 				if (ctx != nullptr && !cancel_request.load())
 				{
 					auto generate_completion = [&](llama_pos n_past, int n_decode_max)
 					{
+						set_progress(L"Generating response");
 						llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
 						llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
 						llama_sampler_chain_add(smpl, llama_sampler_init_dist(seed < 0 ? LLAMA_DEFAULT_SEED : uint32_t(seed)));
@@ -2582,13 +2672,18 @@ void generation()
 						mtmd_context_params mtmd_params = mtmd_context_params_default();
 						mtmd_params.n_threads = 4;
 						mtmd_params.use_gpu = is_cpu ? false : true;
-						mtmd_params.progress_callback = my_llama_progress_callback;
+						mtmd_params.progress_callback = [](float fraction, void*) {
+							set_progress(L"Loading vision model", int(fraction * 100));
+							return true;
+						};
 						mtmd_params.image_min_tokens = -1;
 
+						set_progress(L"Loading vision model");
 						mtmd_context* ctx_mtmd = (download_failed || cancel_request.load()) ? nullptr : mtmd_init_from_file(u8_mmproj_path, model, mtmd_params);
 						if (ctx_mtmd != nullptr && !cancel_request.load())
 						{
 							std::vector<unsigned char*> datas;
+							set_progress(L"Processing images and prompt");
 							std::vector<const mtmd_bitmap*> bitmaps;
 							if (rgba)
 							{
@@ -2837,15 +2932,7 @@ void generation()
 			static auto sd_progress_cb = [](const sd_generation_progress_t* p, void* data) {
 				if (!p)
 					return;
-				if (p->total > 0)
-				{
-					int new_progress = int(float(p->completed) / float(p->total) * 100);
-					if (new_progress != progress)
-					{
-						progress = new_progress;
-						if (window) InvalidateRect(window, NULL, FALSE);
-					}
-				}
+				report_sd_progress(*p);
 				if (p->stage && strcmp(p->stage, "sampling") == 0 && p->stage_data != nullptr && data != nullptr)
 				{
 					const SDProgressCtx* pctx = (const SDProgressCtx*)data;
@@ -3096,6 +3183,7 @@ void generation()
 			}
 
 			sd_ctx_t* sd_ctx = nullptr;
+			set_progress(L"Preparing model");
 			sd_status_t ctx_status = (!backendReady || download_failed || cancel_request.load()) ? SD_STATUS_CANCELLED : sd_ctx_create(ctx_opt, &sd_ctx);
 			sd_opt_free(ctx_opt);
 			if (ctx_status == SD_STATUS_OK && sd_ctx != nullptr)
@@ -3106,10 +3194,10 @@ void generation()
 				}
 				sd_progress_options_t prog_opts = {};
 				prog_opts.console_progress = false;
-				prog_opts.preview.mode = "proj";
-				prog_opts.preview.interval = 2;
-				prog_opts.preview.denoised = true;
-				prog_opts.preview.noisy = false;
+				// Interval zero alone still requests a final preview.
+				prog_opts.preview.mode = preview_interval ? "proj" : "none";
+				prog_opts.preview.interval = preview_interval;
+				prog_opts.preview.denoised = preview_interval != 0;
 				sd_ctx_set_progress_callback(sd_ctx, sd_progress_cb, &prog_ctx, &prog_opts);
 
 				if (mode == MODE::VIDEO)
@@ -3213,6 +3301,7 @@ void generation()
 
 						video_output::Movie movie(w2, h2, fps, is_minimax_video && !source.empty());
 						const bool generateAudio = video_model != VIDEO_MODEL::WAN_2_2;
+						if (!source.empty()) set_progress(L"Reading source video");
 						if (!source.empty() && !video_output::append_source(movie, source, file.wstring(), generateAudio)) {
 							final_errors = "Could not decode or encode the open video and its soundtrack.";
 							return false;
@@ -3289,9 +3378,11 @@ void generation()
 						}
 						if (cancel_request.load()) return false;
 						sd_result_t* raw = nullptr;
+						set_progress(L"Generating video");
 						auto status = sd_generate_video(sd_ctx, vid_opt, &raw);
 						std::unique_ptr<sd_result_t, PFN_sd_result_free> result(raw, sd_result_free);
 						if (status != SD_STATUS_OK || !raw || cancel_request.load()) return false;
+						set_progress(L"Encoding video");
 						const int actual = sd_result_get_fps(raw);
 						if ((actual > 0 && actual != modelFps) || sd_result_get_image_count(raw) < (size_t)needed) {
 							final_errors = "The model returned an unexpected frame rate or too few frames.";
@@ -3343,6 +3434,7 @@ void generation()
 								return false;
 							}
 						}
+						set_progress(L"Saving video");
 						if (cancel_request.load() || !movie.finish()) return false;
 						EnterCriticalSection(&image_cs);
 						w = w2;
@@ -3450,10 +3542,12 @@ void generation()
 					}
 
 					sd_result_t* img_result = nullptr;
+					set_progress(L"Generating image");
 					sd_status_t img_status = sd_generate_image(sd_ctx, img_opt, &img_result);
 					sd_opt_free(img_opt);
 					if (img_status == SD_STATUS_OK && img_result != nullptr)
 					{
+						set_progress(L"Saving images");
 						const int num_images = (int)sd_result_get_image_count(img_result);
 						for (int batch_index = 0; batch_index < num_images; ++batch_index)
 						{
@@ -3564,6 +3658,8 @@ void save_settings(HWND hWnd = nullptr)
 		write_dword(L"TextModel", (DWORD)text_model);
 		write_dword(L"VideoModel", (DWORD)video_model);
 		write_dword(L"BatchCount", (DWORD)batch_count);
+		write_dword(L"ImagePreviewInterval", image_preview_interval);
+		write_dword(L"VideoPreviewInterval", video_preview_interval);
 		write_dword(L"VideoFPS", (DWORD)video_fps);
 		write_dword(L"VideoSeconds", (DWORD)video_seconds);
 		wchar_t gpuBuf[128] = {};
@@ -3763,8 +3859,24 @@ bool show_resolution_dialog(HWND parent, int& in_out_w, int& in_out_h)
 	return state.ok;
 }
 
+static void configure_vulkan_submissions()
+{
+	// Give Windows more frequent scheduling opportunities on long GGML graphs.
+	// Both Vulkan DLLs read this once at device creation. Respect launch overrides.
+	constexpr char key[] = "GGML_VK_MAX_NODES_PER_SUBMIT";
+	if (GetEnvironmentVariableA(key, nullptr, 0) != 0) return;
+
+	// The /MT executable and the Vulkan DLLs have separate CRT environment caches.
+	// Update the DLLs' shared CRT if already loaded, or seed the process environment.
+	HMODULE crt = GetModuleHandleW(L"ucrtbase.dll");
+	auto putenvShared = crt ? (decltype(&_putenv_s))GetProcAddress(crt, "_putenv_s") : nullptr;
+	if (!putenvShared || putenvShared(key, "8") != 0)
+		SetEnvironmentVariableA(key, "8");
+}
+
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR lpCmdLine, _In_ int nCmdShow)
 {
+	configure_vulkan_submissions();
 	_wgetcwd(originalWorkingDir, MAX_PATH); // save original working dir at startup
 	InitializeCriticalSection(&image_cs);
 	InitializeCriticalSection(&log_cs);
@@ -3810,6 +3922,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				video_model = (VIDEO_MODEL)val;
 			if (read_dword(L"BatchCount", val) && (val == 1 || val == 4 || val == 8 || val == 16))
 				batch_count = (int)val;
+			auto read_preview_interval = [&](const wchar_t* key, int& interval) {
+				DWORD saved;
+				if (read_dword(key, saved))
+					for (const auto& choice : preview_choices)
+						if (saved == (DWORD)choice.interval) interval = choice.interval;
+			};
+			read_preview_interval(L"ImagePreviewInterval", image_preview_interval);
+			read_preview_interval(L"VideoPreviewInterval", video_preview_interval);
 			if (read_dword(L"VideoFPS", val) && val >= 1 && val <= 120)
 				video_fps = (int)val;
 			if (read_dword(L"VideoSeconds", val) && val >= 1 && val <= video_seconds_max)
@@ -3926,8 +4046,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				wchar_t mem_status[128] = {};
 				get_memory_status_string(mem_status, 128);
 				wchar_t text[1024] = {};
-				if (is_generating.load())
-					_snwprintf(text, sizeof(text) / sizeof(wchar_t), L"mini-ai %dx%dpx (%d%%) | %s", w2, h2, progress.load(), mem_status);
+				const int percent = current_progress().percent;
+				if (is_generating.load() && percent >= 0)
+					_snwprintf(text, ARRAYSIZE(text), L"mini-ai %dx%dpx (%d%%) | %s", w2, h2, percent, mem_status);
 				else
 					_snwprintf(text, sizeof(text) / sizeof(wchar_t), L"mini-ai %dx%dpx | %s", w2, h2, mem_status);
 				SetWindowText(hWnd, text);
@@ -3939,6 +4060,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 		{
 			PAINTSTRUCT ps;
 			HDC hdc = BeginPaint(hWnd, &ps);
+			const auto progress = current_progress();
 
 			// Single offscreen DIB for everything we paint (image + refs + splitter)
 			const int ref_h = get_ref_container_height();
@@ -4038,7 +4160,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				LeaveCriticalSection(&image_cs);
 
 				// Soft transparent Gaussian glow traveling around the perimeter (blended into the DIB)
-				if ((is_generating.load() || cancel_request.load()) && current_download.empty() && h2 > 20 && w2 > 20)
+				if ((is_generating.load() || cancel_request.load()) && !progress.downloading && h2 > 20 && w2 > 20)
 				{
 					const int thickness = 16;
 					const float sigma = 200.0f;
@@ -4112,25 +4234,25 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				HBITMAP hOldBmp = (HBITMAP)SelectObject(memDC, hBmp);
 				SetBkMode(memDC, TRANSPARENT);
 
-				auto draw_centered_text = [&](const wchar_t* status, int fontSize, COLORREF color, bool singleLine)
+				auto draw_centered_text = [&](const wchar_t* status, int fontSize, COLORREF color, bool singleLine, int offsetY = 0)
 				{
 					HFONT hFont = CreateFont(fontSize, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
 					HFONT hOld = (HFONT)SelectObject(memDC, hFont);
-					RECT textRect = { 0, 0, w2, h2 };
+					RECT textRect = { 0, offsetY, w2, h2 + offsetY };
 
 					if (singleLine)
 					{
 						RECT shadowRect = textRect;
 						OffsetRect(&shadowRect, 2, 2);
 						SetTextColor(memDC, RGB(10, 10, 10));
-						DrawText(memDC, status, -1, &shadowRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+						DrawText(memDC, status, -1, &shadowRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 						SetTextColor(memDC, color);
-						DrawText(memDC, status, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+						DrawText(memDC, status, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 					}
 					else
 					{
 						RECT calcRect = textRect;
-						DrawText(memDC, status, -1, &calcRect, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+						DrawText(memDC, status, -1, &calcRect, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
 						int textHeight = calcRect.bottom - calcRect.top;
 						int offset = (h2 - textHeight) / 2;
 						textRect.top += offset;
@@ -4138,28 +4260,39 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 						RECT shadowRect = textRect;
 						OffsetRect(&shadowRect, 2, 2);
 						SetTextColor(memDC, RGB(10, 10, 10));
-						DrawText(memDC, status, -1, &shadowRect, DT_CENTER | DT_WORDBREAK);
+						DrawText(memDC, status, -1, &shadowRect, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
 						SetTextColor(memDC, color);
-						DrawText(memDC, status, -1, &textRect, DT_CENTER | DT_WORDBREAK);
+						DrawText(memDC, status, -1, &textRect, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
 					}
 
 					SelectObject(memDC, hOld);
 					DeleteObject(hFont);
 				};
 
-				if (!current_download.empty())
+				if (cancel_request.load())
 				{
-					wchar_t status[4096] = {};
-					_snwprintf(status, ARRAYSIZE(status), L"Downloading model: %d%% (%d MB / %d MB)\n%s", progress.load(), download_completed_MB, download_total_MB, current_download.c_str());
-					draw_centered_text(status, 22, RGB(255, 255, 255), false);
+					draw_centered_text(L"Stopping...", 64, RGB(255, 255, 255), true);
 				}
-				else if (progress > 0 && progress < 100 && !cancel_request.load())
+				else if (is_generating.load())
 				{
-					wchar_t status[32] = {};
-					_snwprintf(status, ARRAYSIZE(status), L"%d%%", progress.load());
-					draw_centered_text(status, 64, RGB(255, 255, 255), true);
+					const COLORREF white = RGB(255, 255, 255);
+					if (progress.downloading)
+						draw_centered_text(progress.label.c_str(), 22, white, false);
+					else
+					{
+						const int labelSize = std::clamp(min(w2 / 15, h2 / 5), 14, 24);
+						const int numberSize = std::clamp(min(w2 / 3, h2 / 2), 20, 64);
+						const bool counted = progress.percent >= 0;
+						if (counted)
+						{
+							wchar_t percent[16];
+							swprintf_s(percent, L"%d%%", progress.percent);
+							draw_centered_text(percent, numberSize, white, true, -labelSize / 2 - 2);
+						}
+						draw_centered_text(progress.label.c_str(), labelSize, white, true, counted ? numberSize / 2 + 2 : 0);
+					}
 				}
-				else if (!is_generating.load() && !final_errors.empty())
+				else if (!final_errors.empty())
 				{
 					int cnt = MultiByteToWideChar(CP_UTF8, 0, final_errors.c_str(), -1, nullptr, 0);
 					std::wstring wstr(cnt, 0);
@@ -4167,11 +4300,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 					wchar_t status[4096] = {};
 					_snwprintf(status, ARRAYSIZE(status), L"Errors:\n%s", wstr.c_str());
 					draw_centered_text(status, 22, RGB(255, 255, 255), false);
-				}
-				else if (is_generating.load() || cancel_request.load())
-				{
-					const wchar_t* status = cancel_request.load() ? L"Stopping..." : L"Working...";
-					draw_centered_text(status, 64, RGB(255, 255, 255), true);
 				}
 				else if (rgba == nullptr && !is_generating.load() && !has_video)
 				{
@@ -4650,6 +4778,19 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				AppendMenu(hBatchCountMenu, MF_STRING | (batch_count == 16 ? MF_CHECKED : 0), 1114, L"16");
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hBatchCountMenu, L"Batch  count...");
 
+				constexpr int preview_base = 1120;
+				int& preview_interval = mode == MODE::VIDEO ? video_preview_interval : image_preview_interval;
+				if (mode != MODE::ASK) {
+					HMENU previews = CreatePopupMenu();
+					for (int i = 0; i < ARRAYSIZE(preview_choices); ++i) {
+						const auto& choice = preview_choices[i];
+						UINT flags = MF_STRING | (preview_interval == choice.interval ? MF_CHECKED : 0);
+						AppendMenu(previews, flags, preview_base + i, choice.label);
+					}
+					AppendMenu(hMenu, MF_POPUP, (UINT_PTR)previews,
+						mode == MODE::VIDEO ? L"Video generation previews..." : L"Image generation previews...");
+				}
+
 				HMENU hImageModelMenu = CreatePopupMenu();
 				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::Z_IMAGE_TURBO ? MF_CHECKED : 0), 1200, L"Z-Image Turbo");
 				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::FLUX2_KLEIN_9B ? MF_CHECKED : 0), 1210, L"Flux 2 Klein");
@@ -4770,6 +4911,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				}
 				else if (selection == 1114) {
 					batch_count = 16;
+				}
+				else if (selection >= preview_base && selection < preview_base + (int)ARRAYSIZE(preview_choices)) {
+					preview_interval = preview_choices[selection - preview_base].interval;
 				}
 				else if (selection == 1200) {
 					image_model = IMAGE_MODEL::Z_IMAGE_TURBO;
