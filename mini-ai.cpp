@@ -43,6 +43,10 @@
 #include <iomanip>
 #include <iostream>
 #include <vector>
+#include <algorithm>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <cmath>
 #include <csignal>
 
@@ -104,7 +108,7 @@ static const int button_height = 45; // height of all the buttons on the bottom 
 static const int splitter_thickness = 8; // image/textbox separator thickness
 static const int reference_image_area_height = 120; // fixed height area for reference images
 static bool is_dragging = false; // separator dragging
-static int progress = 0; // progress of current processing task
+static std::atomic<int> progress{0}; // progress of current processing task
 static int download_total_MB = 0; // current total model download size megabytes
 static int download_completed_MB = 0; // current model download completed megabytes
 static bool offload_to_cpu = false; // keep parameters offloaded to CPU (can help with out of memory)
@@ -936,7 +940,7 @@ void layout_video_settings_bar(int y)
 	const int margin = 8;
 	const int label_gap = 6;
 	const int combo_list_h = 300; // dropdown list height
-	const int group_gap = 16;
+	const int group_gap = 8;
 
 	// Height of the closed combobox is determined by its font; center it vertically in the bar
 	RECT crc = {};
@@ -945,19 +949,28 @@ void layout_video_settings_bar(int y)
 	if (combo_h <= 0 || combo_h > settings_bar_height) combo_h = settings_bar_height - 8;
 	const int combo_y = y + (settings_bar_height - combo_h) / 2;
 
-	// Two equal-width groups (label + combo) spanning the whole window width
 	const int lw_fps = measure(hLblVideoFps) + 4;
 	const int lw_sec = measure(hLblVideoSeconds) + 4;
-	const int group_w = (w2 - margin * 2 - group_gap) / 2;
-	const int combo_w_fps = max(40, group_w - lw_fps - label_gap);
-	const int combo_w_sec = max(40, group_w - lw_sec - label_gap);
-
+	const int combo_w = max(40, (w2 - margin * 2 - group_gap - label_gap * 2 - lw_fps - lw_sec) / 2);
 	int x = margin;
-	MoveWindow(hLblVideoFps, x, y, lw_fps, settings_bar_height, TRUE);
-	MoveWindow(hCmbVideoFps, x + lw_fps + label_gap, combo_y, combo_w_fps, combo_list_h, TRUE);
-	x = margin + group_w + group_gap;
-	MoveWindow(hLblVideoSeconds, x, y, lw_sec, settings_bar_height, TRUE);
-	MoveWindow(hCmbVideoSeconds, x + lw_sec + label_gap, combo_y, combo_w_sec, combo_list_h, TRUE);
+	auto place = [&](HWND label, HWND combo, int width) {
+		MoveWindow(label, x, y, width, settings_bar_height, TRUE);
+		x += width + label_gap;
+		MoveWindow(combo, x, combo_y, combo_w, combo_list_h, TRUE);
+		x += combo_w + group_gap;
+	};
+	place(hLblVideoFps, hCmbVideoFps, lw_fps);
+	place(hLblVideoSeconds, hCmbVideoSeconds, lw_sec);
+}
+
+// Wan TI2V and LTX accept keyframes. Only H3 Ref2VA supports free-standing
+// image references with no starting frame in the bundled video API.
+static VIDEO_MODEL video_request_model()
+{
+	if (!has_video && !rgba && !reference_images.empty() &&
+		(video_model == VIDEO_MODEL::WAN_2_2 || video_model == VIDEO_MODEL::LTX_2_3))
+		return VIDEO_MODEL::MINIMAX_H3_SMALL;
+	return video_model;
 }
 
 void redraw()
@@ -968,7 +981,7 @@ void redraw()
 	wchar_t text[1024] = {};
 	if (is_generating.load())
 	{
-		_snwprintf(text, sizeof(text) / sizeof(wchar_t), L"mini-ai %dx%dpx (%d%%) | %s", w2, h2, progress, mem_status);
+		_snwprintf(text, sizeof(text) / sizeof(wchar_t), L"mini-ai %dx%dpx (%d%%) | %s", w2, h2, progress.load(), mem_status);
 	}
 	else
 	{
@@ -996,7 +1009,7 @@ void redraw()
 			SetWindowText(hBtnGenerate, L"\u2728 Ask \u2728");
 			break;
 		case MODE::VIDEO:
-			SetWindowText(hBtnGenerate, L"\u2728 Video \u2728");
+			SetWindowText(hBtnGenerate, video_request_model() != video_model ? L"H3 Small" : L"\u2728 Video \u2728");
 			break;
 		}
 	}
@@ -1676,9 +1689,319 @@ void paste_image(bool is_reference = false)
 	CloseClipboard();
 }
 
+// Encode the optional source and one generated clip into a single MP4.
+namespace video_output {
+using Microsoft::WRL::ComPtr;
+constexpr int rate = 48000;
+constexpr int64_t ticks = 10000000;
+constexpr int fade = rate / 100; // 10 ms of PCM held back at each join
+
+struct Movie {
+	int width, height, fps;
+	bool captureContext;
+	ComPtr<IMFSinkWriter> writer;
+	DWORD video = 0, audio = 0;
+	bool sound = false;
+	int64_t frames = 0, samples = 0;
+	std::vector<uint8_t> last;
+	std::deque<std::vector<uint8_t>> context;
+	std::vector<float> tail, pending;
+	std::wstring path;
+	bool committed = false;
+
+	Movie(int w, int h, int f, bool minimax) : width(w), height(h), fps(f), captureContext(minimax) {}
+	~Movie() {
+		writer.Reset();
+		if (!committed && !path.empty()) DeleteFileW(path.c_str());
+	}
+
+	bool open(const std::wstring& file, bool withAudio) {
+		if (FAILED(MFCreateSinkWriterFromURL(file.c_str(), nullptr, nullptr, &writer))) return false;
+		path = file;
+		sound = withAudio;
+		for (bool input : {false, true}) {
+			ComPtr<IMFMediaType> type;
+			if (FAILED(MFCreateMediaType(&type))) return false;
+			type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+			type->SetGUID(MF_MT_SUBTYPE, input ? MFVideoFormat_RGB32 : MFVideoFormat_H264);
+			type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+			MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, width, height);
+			MFSetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, fps, 1);
+			MFSetAttributeRatio(type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+			if (input) type->SetUINT32(MF_MT_DEFAULT_STRIDE, width * 4);
+			else type->SetUINT32(MF_MT_AVG_BITRATE, 8000000);
+			if (FAILED(input ? writer->SetInputMediaType(video, type.Get(), nullptr) :
+				writer->AddStream(type.Get(), &video))) return false;
+		}
+		if (sound) for (bool input : {false, true}) {
+			ComPtr<IMFMediaType> type;
+			if (FAILED(MFCreateMediaType(&type))) return false;
+			type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+			type->SetGUID(MF_MT_SUBTYPE, input ? MFAudioFormat_PCM : MFAudioFormat_AAC);
+			type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+			type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
+			type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+			type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, input ? rate * 4 : 24000);
+			if (input) type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+			if (FAILED(input ? writer->SetInputMediaType(audio, type.Get(), nullptr) :
+				writer->AddStream(type.Get(), &audio))) return false;
+		}
+		return SUCCEEDED(writer->BeginWriting());
+	}
+
+	bool write(DWORD stream, const void* data, DWORD bytes, int64_t begin, int64_t end) {
+		ComPtr<IMFMediaBuffer> buffer;
+		ComPtr<IMFSample> sample;
+		BYTE* dst = nullptr;
+		if (FAILED(MFCreateMemoryBuffer(bytes, &buffer)) || FAILED(buffer->Lock(&dst, nullptr, nullptr))) return false;
+		memcpy(dst, data, bytes);
+		buffer->Unlock();
+		return SUCCEEDED(buffer->SetCurrentLength(bytes)) && SUCCEEDED(MFCreateSample(&sample)) &&
+			SUCCEEDED(sample->AddBuffer(buffer.Get())) && SUCCEEDED(sample->SetSampleTime(begin)) &&
+			SUCCEEDED(sample->SetSampleDuration(end - begin)) && SUCCEEDED(writer->WriteSample(stream, sample.Get()));
+	}
+
+	bool frame(const uint8_t* rgb) {
+		std::vector<uint8_t> bgr(width * height * 4);
+		for (int i = 0; i < width * height; ++i) {
+			bgr[i*4] = rgb[i*3+2];
+			bgr[i*4+1] = rgb[i*3+1];
+			bgr[i*4+2] = rgb[i*3];
+		}
+		if (!write(video, bgr.data(), (DWORD)bgr.size(), frames*ticks/fps, (frames+1)*ticks/fps)) return false;
+		last.assign(rgb, rgb + width*height*3);
+		++frames;
+		if (captureContext) {
+			// Ref2VA takes 24 fps. Sample the timeline rather than keeping every high-FPS frame.
+			int count = int(frames*24/fps - (frames-1)*24/fps);
+			while (count-- > 0) {
+				if (context.size() == 22) context.pop_front();
+				context.push_back(last);
+			}
+		}
+		return true;
+	}
+
+	bool flush(size_t count) {
+		if (!count) return true;
+		std::vector<int16_t> pcm(count*2);
+		for (size_t i = 0; i < pcm.size(); ++i)
+			pcm[i] = (int16_t)(max(-1.f, min(1.f, pending[i])) * 32767);
+		const int64_t end = samples + count;
+		if (!write(audio, pcm.data(), (DWORD)pcm.size()*2, samples*ticks/rate, end*ticks/rate)) return false;
+		samples = end;
+		pending.erase(pending.begin(), pending.begin() + pcm.size());
+		return true;
+	}
+
+	// Supply exactly the samples covered by the frame just written. A skipped
+	// conditioning frame provides pre-roll for the crossfade without time drift.
+	template<class Read> bool soundtrack(Read read, bool join = false, int preRoll = 0) {
+		if (!sound) return true;
+		int n = int(frames*rate/fps - samples - pending.size()/2);
+		int overlap = min((int)pending.size()/2, preRoll);
+		if (join) {
+			int held = (int)pending.size()/2;
+			int first = overlap ? held-overlap : 0;
+			for (int i = first; i < held; ++i) {
+				float a = float(i-first+1)/(held-first+1);
+				for (int c = 0; c < 2; ++c) {
+					float next = overlap ? read(i-held, c) : 0.f;
+					pending[i*2+c] += (next - pending[i*2+c])*a;
+				}
+			}
+		}
+		for (int i = 0; i < n; ++i) {
+			float gain = join && !overlap ? min(1.f, float(i)/min(fade,n)) : 1.f;
+			for (int c = 0; c < 2; ++c) pending.push_back(gain * read(i,c));
+		}
+		if (captureContext) {
+			tail.insert(tail.end(), pending.end() - n*2, pending.end());
+			if (tail.size() > 2*rate) tail.erase(tail.begin(), tail.end() - 2*rate);
+		}
+		return flush(pending.size()/2 > fade ? pending.size()/2 - fade : 0);
+	}
+
+	bool finish() {
+		if (!flush(pending.size()/2) || FAILED(writer->Finalize())) return false;
+		writer.Reset();
+		committed = true;
+		return true;
+	}
+};
+
+// Independent readers let us pull just enough audio for each frame even with
+// variable frame rates, audio offsets and different stream end times.
+struct Track {
+	ComPtr<IMFSourceReader> reader;
+	DWORD stream;
+	bool ended = false;
+	int64_t time = 0, duration = 0;
+	UINT32 channels = 0, hz = 0;
+	UINT32 codedWidth = 0, codedHeight = 0, left = 0, top = 0, width = 0, height = 0;
+	LONG defaultStride = 0;
+
+	bool refresh_format() {
+		ComPtr<IMFMediaType> format;
+		GUID subtype = {};
+		if (FAILED(reader->GetCurrentMediaType(stream, &format)) ||
+			FAILED(format->GetGUID(MF_MT_SUBTYPE, &subtype))) return false;
+		if (stream == MF_SOURCE_READER_FIRST_AUDIO_STREAM) {
+			channels = MFGetAttributeUINT32(format.Get(), MF_MT_AUDIO_NUM_CHANNELS, 0);
+			hz = MFGetAttributeUINT32(format.Get(), MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
+			return subtype == MFAudioFormat_Float && channels && hz;
+		}
+		if (subtype != MFVideoFormat_RGB32 ||
+			FAILED(MFGetAttributeSize(format.Get(), MF_MT_FRAME_SIZE, &codedWidth, &codedHeight)) ||
+			!codedWidth || !codedHeight || codedWidth > LONG_MAX/4) return false;
+		defaultStride = (LONG)MFGetAttributeUINT32(format.Get(), MF_MT_DEFAULT_STRIDE, -(LONG)codedWidth*4);
+		// H.264 decoders can expose a padded surface after the first sample.
+		// Use the full surface for stride calculations and only copy the visible area.
+		left = top = 0;
+		width = codedWidth;
+		height = codedHeight;
+		MFVideoArea area = {};
+		for (const auto& key : { MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE }) {
+			if (FAILED(format->GetBlob(key, (UINT8*)&area, sizeof(area), nullptr))) continue;
+			if (area.OffsetX.value < 0 || area.OffsetY.value < 0 || area.Area.cx <= 0 || area.Area.cy <= 0) return false;
+			left = area.OffsetX.value;
+			top = area.OffsetY.value;
+			width = area.Area.cx;
+			height = area.Area.cy;
+			if (left + width > codedWidth || top + height > codedHeight) return false;
+			break;
+		}
+		return true;
+	}
+
+	bool open(const wchar_t* file, bool video, bool& missing) {
+		stream = video ? MF_SOURCE_READER_FIRST_VIDEO_STREAM : MF_SOURCE_READER_FIRST_AUDIO_STREAM;
+		ComPtr<IMFAttributes> attrs;
+		if (FAILED(MFCreateAttributes(&attrs, 1))) return false;
+		if (video) attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+		if (FAILED(MFCreateSourceReaderFromURL(file, attrs.Get(), &reader))) return false;
+		ComPtr<IMFMediaType> type;
+		HRESULT hr = reader->GetNativeMediaType(stream, 0, &type);
+		if (!video && hr == MF_E_INVALIDSTREAMNUMBER) {
+			missing = ended = true;
+			return true;
+		}
+		if (FAILED(hr) || FAILED(reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE)) ||
+			FAILED(reader->SetStreamSelection(stream, TRUE)) || FAILED(MFCreateMediaType(&type))) return false;
+		type->SetGUID(MF_MT_MAJOR_TYPE, video ? MFMediaType_Video : MFMediaType_Audio);
+		type->SetGUID(MF_MT_SUBTYPE, video ? MFVideoFormat_RGB32 : MFAudioFormat_Float);
+		return SUCCEEDED(reader->SetCurrentMediaType(stream, nullptr, type.Get())) && refresh_format();
+	}
+
+	bool next(ComPtr<IMFMediaBuffer>& buffer) {
+		while (!cancel_request.load()) {
+			ComPtr<IMFSample> sample;
+			DWORD flags = 0;
+			if (FAILED(reader->ReadSample(stream, 0, nullptr, &flags, &time, &sample)) ||
+				(flags & MF_SOURCE_READERF_ERROR)) return false;
+			// A format change may arrive together with the first sample in that format.
+			if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) && !refresh_format()) return false;
+			if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+				ended = true;
+				return true;
+			}
+			if (!sample) continue;
+			duration = 0;
+			sample->GetSampleDuration(&duration);
+			return SUCCEEDED(sample->ConvertToContiguousBuffer(&buffer));
+		}
+		return false;
+	}
+};
+
+bool append_source(Movie& movie, const std::wstring& file, const std::wstring& output, bool generateAudio) {
+	Track v, a;
+	bool silent = false;
+	if (!v.open(file.c_str(), true, silent) || !a.open(file.c_str(), false, silent) ||
+		!movie.open(output, generateAudio || !silent)) return false;
+
+	std::vector<float> packet;
+	bool ok = true;
+	auto read = [&](int i, int c) -> float {
+		int64_t t = ((movie.frames-1)*rate/movie.fps + i)*ticks/rate;
+		while (!a.ended && ok) {
+			if (t < a.time) return 0;
+			const UINT32 channels = a.channels;
+			double position = double(t-a.time)*a.hz/ticks;
+			size_t pos = (size_t)position, count = packet.size()/channels;
+			if (pos < count) {
+				int channel = channels == 1 ? 0 : c;
+				float first = packet[pos*channels + channel];
+				float second = packet[min(pos+1,count-1)*channels + channel];
+				return first + (second-first)*float(position-pos);
+			}
+			ComPtr<IMFMediaBuffer> buffer;
+			ok = a.next(buffer);
+			if (!ok || a.ended) break;
+			BYTE* data;
+			DWORD bytes;
+			ok = SUCCEEDED(buffer->Lock(&data, nullptr, &bytes));
+			if (!ok) break;
+			packet.assign((float*)data, (float*)data + bytes/sizeof(float));
+			buffer->Unlock();
+		}
+		return 0;
+	};
+
+	std::vector<uint8_t> rgb, scaled(movie.width*movie.height*3);
+	int64_t end = 0, origin = 0;
+	bool haveFrame = false;
+	while (!v.ended) {
+		ComPtr<IMFMediaBuffer> buffer;
+		if (!v.next(buffer)) return false;
+		// Some H.264 decoders start presentation after the reorder delay.
+		if (!haveFrame) origin = v.time;
+		int64_t until = (v.ended ? end : v.time) - origin;
+		// Sample at the end of each output interval so downsampling keeps the final pose.
+		int64_t target = (until*movie.fps + (v.ended ? ticks/2 : movie.fps))/ticks;
+		if (v.ended && haveFrame) target = max(target, 1LL);
+		while (haveFrame && movie.frames < target) {
+			if (cancel_request.load() || !movie.frame(scaled.data()) || !movie.soundtrack(read) || !ok) return false;
+		}
+		if (v.ended) break;
+		end = v.time + (v.duration > 0 ? v.duration : ticks/movie.fps);
+		const UINT32 w = v.width, h = v.height;
+		rgb.resize((size_t)w*h*3);
+		ComPtr<IMF2DBuffer> plane;
+		BYTE* row;
+		LONG stride;
+		if (SUCCEEDED(buffer.As(&plane))) {
+			if (FAILED(plane->Lock2D(&row, &stride))) return false;
+		} else {
+			DWORD bytes;
+			if (FAILED(buffer->Lock(&row, nullptr, &bytes))) return false;
+			stride = v.defaultStride;
+			const auto pitch = abs((int64_t)stride);
+			if (pitch < v.codedWidth*4 || pitch*v.codedHeight > bytes) { buffer->Unlock(); return false; }
+			if (stride < 0) row -= (v.codedHeight-1)*(int64_t)stride;
+		}
+		row += (int64_t)v.top*stride + v.left*4;
+		for (UINT32 y = 0; y < h; ++y, row += stride) {
+			for (UINT32 x = 0; x < w; ++x) {
+				auto dst = rgb.data() + ((size_t)y*w+x)*3;
+				dst[0] = row[x*4+2];
+				dst[1] = row[x*4+1];
+				dst[2] = row[x*4];
+			}
+		}
+		if (plane) plane->Unlock2D(); else buffer->Unlock();
+		if (w == movie.width && h == movie.height) scaled.swap(rgb);
+		else if (!stbir_resize_uint8_srgb(rgb.data(), w, h, 0, scaled.data(), movie.width, movie.height, 0, STBIR_RGB)) return false;
+		haveFrame = true;
+	}
+	return movie.frames > 0;
+}
+} // namespace video_output
+
 void generation()
 {
-	static sd_ctx_t* sd_ctx = nullptr;
+	static std::mutex cancelMutex;
+	static sd_ctx_t* activeContext = nullptr;
 	using PFN_sd_cancel_generation = decltype(&sd_cancel_generation);
 	static PFN_sd_cancel_generation sd_cancel_generation = nullptr;
 
@@ -1686,9 +2009,10 @@ void generation()
 	{
 		// When entering this function while generation already running, it acts as a generation cancellation request:
 		cancel_request.store(true);
-		if (sd_ctx != nullptr && sd_cancel_generation != nullptr)
+		std::lock_guard lock(cancelMutex);
+		if (activeContext && sd_cancel_generation)
 		{
-			sd_cancel_generation(sd_ctx, SD_CANCEL_ALL);
+			sd_cancel_generation(activeContext, SD_CANCEL_ALL);
 		}
 		return;
 	}
@@ -1697,9 +2021,27 @@ void generation()
 	progress_errors.clear();
 	final_errors.clear();
 
-	std::thread worker([] {
-		is_generating.store(true);
-		clear_video_player(); // stop any previous in-window video playback
+	const std::wstring source = mode == MODE::VIDEO && has_video ? current_video_path : L"";
+	const VIDEO_MODEL requestModel = video_request_model();
+	const bool useCanvasImage = mode == MODE::VIDEO && !has_video && rgba != nullptr;
+	is_generating.store(true);
+	clear_video_player();
+	std::thread worker([source, fps = video_fps, seconds = video_seconds,
+		canvasWidth = w2, canvasHeight = h2, video_model = requestModel, useCanvasImage, mode = mode] {
+		// Restore the stopped source on cancellation or failure, including early exits.
+		struct Completion {
+			std::wstring video;
+			~Completion() {
+				progress = 0;
+				cancel_request.store(false);
+				if (!video.empty() && window) {
+					auto copy = _wcsdup(video.c_str());
+					if (copy && !PostMessage(window, WM_APP + 1, 1, (LPARAM)copy)) free(copy);
+				}
+				is_generating.store(false);
+				if (window) PostMessage(window, WM_APP + 4, 0, 0);
+			}
+		} completion{source};
 		redraw();
 
 		std::string prompt;
@@ -1714,6 +2056,7 @@ void generation()
 		}
 
 		const bool has_image = rgba != nullptr || !reference_images.empty();
+		const bool useRef2VA = !source.empty() || !reference_images.empty();
 
 		wchar_t models_path[MAX_PATH] = {};
 		_snwprintf(models_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models");
@@ -2427,6 +2770,9 @@ void generation()
 			LINK_DLL_FUNCTION(sd_ctx_opt_create, stable_diffusion);
 			LINK_DLL_FUNCTION(sd_img_gen_opt_create, stable_diffusion);
 			LINK_DLL_FUNCTION(sd_vid_gen_opt_create, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_opt_set_videos, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_tensor_create_from_chunks, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_ctx_get_video_frame_count, stable_diffusion);
 			LINK_DLL_FUNCTION(sd_opt_free, stable_diffusion);
 			LINK_DLL_FUNCTION(sd_opt_set_bool, stable_diffusion);
 			LINK_DLL_FUNCTION(sd_opt_set_int, stable_diffusion);
@@ -2590,7 +2936,7 @@ void generation()
 					EnsureModelExists(L"https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_fp16.safetensors?download=true", vae_path);
 					EnsureModelExists(L"https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors?download=true", audio_vae_path);
 					EnsureModelExists(L"https://huggingface.co/leejet/MiniMax-H3-GGUF/resolve/main/qwen3vl_32b_minimax_h3-Q4_K_M.gguf?download=true", text_encoder_path);
-					if (reference_images.empty())
+					if (!useRef2VA)
 					{
 						_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_fl2va_pruned-Q4_K_M.gguf");
 						EnsureModelExists(L"https://huggingface.co/leejet/MiniMax-H3-GGUF/resolve/main/minimax_h3_fl2va_pruned-Q4_K_M.gguf?download=true", diffusion_model_path);
@@ -2613,13 +2959,13 @@ void generation()
 					EnsureModelExists(L"https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors?download=true", audio_vae_path);
 					EnsureModelExists(L"https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/Huihui-Qwen3-VL-4B-Instruct-abliterated-Q4_K_M.gguf?download=true", text_encoder_path);
 					EnsureModelExists(L"https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3/resolve/main/mmh3-4b-ClipProj-v3.1-mlp.safetensors?download=true", embeddings_connectors_path);
-					if (has_image)
+					if (useCanvasImage || useRef2VA)
 					{
 						// Both I2V (init_image) and Ref2VA (ref_images) feed image frames through the Qwen3-VL vision tower
 						_snwprintf(llm_vision_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/mmproj-Huihui-Qwen3-VL-4B-abliterated-F16.gguf");
 						EnsureModelExists(L"https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/mmproj-F16.gguf?download=true", llm_vision_model_path);
 					}
-					if (reference_images.empty())
+					if (!useRef2VA)
 					{
 						_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_fl2va_hyperflow_flash_14b-Q3_K_M.gguf");
 						EnsureModelExists(L"https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash/resolve/main/fl2va_gguf/minimax_h3_fl2va_hyperflow_flash_14b-Q3_K_M.gguf?download=true", diffusion_model_path);
@@ -2729,35 +3075,35 @@ void generation()
 				}
 			}
 
-			std::string backend_str;
-			if (is_cpu)
-			{
-				backend_str = "cpu"; // fully runs on CPU (slow)
+			// Backend selection belongs to the context. Keep diffusion on the selected
+			// GPU, but avoid the Vulkan device loss seen encoding multi-frame Sol-H3 references.
+			const bool solVideo = mode == MODE::VIDEO && video_model == VIDEO_MODEL::MINIMAX_H3_SMALL;
+			const bool cpuOnly = is_cpu;
+			std::string backend;
+			if (cpuOnly) backend = "cpu";
+			else {
+				backend = selected_gpu_device;
+				if (is_text_encode_cpu) backend = backend.empty() ? "te=cpu" : "all=" + backend + ",te=cpu";
 			}
-			else if (!selected_gpu_device.empty())
-			{
-				if (is_text_encode_cpu)
-					backend_str = "all=" + selected_gpu_device + ",te=cpu";
-				else
-					backend_str = selected_gpu_device;
-			}
-			else if (is_text_encode_cpu)
-			{
-				backend_str = "te=cpu";
-			}
-			if (!backend_str.empty())
-			{
-				sd_opt_set_string(ctx_opt, "backend", backend_str.c_str());
-			}
+			//if (solVideo && !source.empty() && !cpuOnly) {
+			//	if (!backend.empty() && backend.find('=') == std::string::npos) backend = "all=" + backend;
+			//	backend += backend.empty() ? "vae=cpu" : ",vae=cpu";
+			//}
+			const bool backendReady = backend.empty() || sd_opt_set_string(ctx_opt, "backend", backend.c_str()) == SD_STATUS_OK;
 			if (offload_to_cpu)
 			{
 				sd_opt_set_string(ctx_opt, "params_backend", "*=cpu"); // --offload-to-cpu param in the command line tool, allows larger models in small vram by offloading model to CPU RAM, but can still use the GPU for generation
 			}
 
-			sd_status_t ctx_status = (download_failed || cancel_request.load()) ? SD_STATUS_CANCELLED : sd_ctx_create(ctx_opt, &sd_ctx);
+			sd_ctx_t* sd_ctx = nullptr;
+			sd_status_t ctx_status = (!backendReady || download_failed || cancel_request.load()) ? SD_STATUS_CANCELLED : sd_ctx_create(ctx_opt, &sd_ctx);
 			sd_opt_free(ctx_opt);
 			if (ctx_status == SD_STATUS_OK && sd_ctx != nullptr)
 			{
+				{
+					std::lock_guard lock(cancelMutex);
+					activeContext = sd_ctx;
+				}
 				sd_progress_options_t prog_opts = {};
 				prog_opts.console_progress = false;
 				prog_opts.preview.mode = "proj";
@@ -2768,23 +3114,16 @@ void generation()
 
 				if (mode == MODE::VIDEO)
 				{
+					const int w2 = max(2, (canvasWidth + 1) & ~1), h2 = max(2, (canvasHeight + 1) & ~1);
 					sd_vid_gen_opt_t* vid_opt = sd_vid_gen_opt_create();
 					sd_opt_set_int(vid_opt, "width", w2);
 					sd_opt_set_int(vid_opt, "height", h2);
-					sd_opt_set_int(vid_opt, "seed", seed);
 					sd_opt_set_string(vid_opt, "prompt", prompt.c_str());
 					sd_opt_set_string(vid_opt, "negative_prompt", negative_prompt.c_str());
 
-					const int requested_frames = video_fps * video_seconds + 1; // +1 start frame
-					sd_opt_set_int(vid_opt, "fps", video_fps);
-					sd_opt_set_int(vid_opt, "video_frames", requested_frames);
-
 					sd_opt_set_float(vid_opt, "strength", 1.0);
-					sd_opt_set_float(vid_opt, "vace_strength", 1.0);
 
 					sd_opt_set_bool(vid_opt, "vae_tiling.enabled", true);
-					// For Sol-H3-VAE (Minimax H3 small), temporal tiling is only needed for longer clips (>5s) and can soften motion on short clips
-					sd_opt_set_bool(vid_opt, "vae_tiling.temporal_tiling", video_model != VIDEO_MODEL::MINIMAX_H3_SMALL || requested_frames > 124);
 
 					if (video_model == VIDEO_MODEL::WAN_2_2)
 					{
@@ -2820,370 +3159,213 @@ void generation()
 						sd_opt_set_float(vid_opt, "sample.guidance.txt_cfg", 1.0);
 					}
 
-					std::vector<RefImageRGB> sd_reference_images;
+					auto render = [&]() -> bool {
+						auto imageTensor = [&](const unsigned char* pixels, int width, int height) -> sd_tensor_t* {
+							if (!pixels || width <= 0 || height <= 0) return nullptr;
+							auto rgb = rgba2ref(pixels, width, height);
+							if (!rgb.data) return nullptr;
+							int64_t shape[] = {3, rgb.width, rgb.height};
+							auto tensor = sd_tensor_create(SD_TENSOR_U8, 3, shape, rgb.data, (size_t)rgb.width*rgb.height*3);
+							free(rgb.data);
+							return tensor;
+						};
 
-					RefImageRGB ref_img = {};
-					if (rgba2 != nullptr)
-					{
-						ref_img = rgba2ref(rgba2, disp_w, disp_h);
-					}
-					else if (rgba != nullptr)
-					{
-						ref_img = rgba2ref(rgba, w, h);
-					}
-					if (is_minimax_video && !reference_images.empty())
-					{
-						// Minimax has separate model if reference images are used
-						if (ref_img.data)
-							sd_reference_images.push_back(ref_img);
-					}
-					else if (ref_img.data)
-					{
-						int64_t init_shape[] = { 3, (int64_t)ref_img.width, (int64_t)ref_img.height };
-						sd_tensor_t* init_tensor = sd_tensor_create(SD_TENSOR_U8, 3, init_shape, ref_img.data, (size_t)ref_img.width * ref_img.height * 3);
-						if (init_tensor)
-						{
-							sd_opt_set_tensor(vid_opt, "init_image", init_tensor);
-							sd_tensor_free(init_tensor);
+						// Only the canvas can supply a still keyframe. Ref2VA takes the
+						// canvas (if present) and every strip image as independent references.
+						sd_tensor_t* still = nullptr;
+						if (useCanvasImage) {
+							still = rgba2 ? imageTensor(rgba2, disp_w, disp_h) : imageTensor(rgba, w, h);
+							if (!still) return false;
 						}
-						free(ref_img.data);
-					}
-
-					// Additional reference images
-					for (const auto& rimg : reference_images)
-					{
-						if (rimg.rgba && rimg.w > 0 && rimg.h > 0)
-						{
-							RefImageRGB conv = rgba2ref(rimg.rgba, rimg.w, rimg.h);
-							if (conv.data)
-								sd_reference_images.push_back(conv);
-						}
-					}
-					if (!sd_reference_images.empty())
-					{
-						if (is_minimax_video)
-						{
-							std::vector<sd_tensor_t*> ref_tensors;
-							for (const auto& r : sd_reference_images)
-							{
-								int64_t rshape[] = { 3, (int64_t)r.width, (int64_t)r.height };
-								sd_tensor_t* t = sd_tensor_create(SD_TENSOR_U8, 3, rshape, r.data, (size_t)r.width * r.height * 3);
-								if (t) ref_tensors.push_back(t);
+						if (is_minimax_video && !reference_images.empty()) {
+							std::vector<sd_tensor_t*> refs;
+							if (still) refs.push_back(still);
+							for (const auto& image : reference_images) {
+								auto tensor = imageTensor(image.rgba, image.w, image.h);
+								if (!tensor) break;
+								refs.push_back(tensor);
 							}
-							if (!ref_tensors.empty())
-							{
-								sd_opt_set_tensors(vid_opt, "ref_images", ref_tensors.data(), ref_tensors.size());
-								for (auto* t : ref_tensors) sd_tensor_free(t);
+							bool ready = refs.size() == reference_images.size() + (still ? 1 : 0) &&
+								sd_opt_set_tensors(vid_opt, "ref_images", refs.data(), refs.size()) == SD_STATUS_OK;
+							for (auto tensor : refs) sd_tensor_free(tensor);
+							if (!ready) {
+								final_errors = "Could not prepare the video reference images.";
+								return false;
 							}
-						}
-						else
-						{
-							// Pack control_frames as a single 4D tensor [3, w2, h2, T]
-							const size_t frame_bytes = (size_t)w2 * h2 * 3;
-							std::vector<uint8_t> packed(frame_bytes * sd_reference_images.size());
-							for (size_t i = 0; i < sd_reference_images.size(); ++i)
-							{
-								const auto& r = sd_reference_images[i];
-								uint8_t* dst = packed.data() + i * frame_bytes;
-								if ((int)r.width == w2 && (int)r.height == h2)
-								{
-									memcpy(dst, r.data, frame_bytes);
-								}
-								else
-								{
-									stbir_resize_uint8_srgb(r.data, (int)r.width, (int)r.height, 0, dst, w2, h2, 0, STBIR_RGB);
-								}
-							}
-							int64_t cf_shape[] = { 3, (int64_t)w2, (int64_t)h2, (int64_t)sd_reference_images.size() };
-							sd_tensor_t* cf_tensor = sd_tensor_create(SD_TENSOR_U8, 4, cf_shape, packed.data(), packed.size());
-							if (cf_tensor)
-							{
-								sd_opt_set_tensor(vid_opt, "control_frames", cf_tensor);
-								sd_tensor_free(cf_tensor);
-							}
-						}
-					}
-
-					sd_result_t* vid_result = nullptr;
-					sd_status_t vid_status = sd_generate_video(sd_ctx, vid_opt, &vid_result);
-					sd_opt_free(vid_opt);
-					if (vid_status == SD_STATUS_OK && vid_result != nullptr)
-					{
-						const int num_frames = (int)sd_result_get_image_count(vid_result);
-						const int out_fps = sd_result_get_fps(vid_result) > 0 ? sd_result_get_fps(vid_result) : video_fps;
-						const sd_audio_t* audio = sd_result_get_audio(vid_result);
-
-						time_t t = std::time(nullptr);
-						struct tm* tmptr;
-						struct tm time_info;
-						tmptr = &time_info;
-						localtime_s(&time_info, &t);
-
-						// Present last frame to window (history)
-						if (num_frames > 0)
-						{
-							const sd_tensor_t* last_frame = sd_result_get_image(vid_result, (size_t)(num_frames - 1));
-							if (last_frame != nullptr)
-							{
-								const uint8_t* fdata = (const uint8_t*)sd_tensor_data(last_frame);
-								const int fw = (int)sd_tensor_dim(last_frame, 1);
-								const int fh = (int)sd_tensor_dim(last_frame, 2);
-								if (fdata && fw > 0 && fh > 0)
-								{
-									EnterCriticalSection(&image_cs);
-									w = fw;
-									h = fh;
-									if (rgba)
-									{
-										free(rgba);
-										rgba = nullptr;
-									}
-									rgba = (unsigned char*)malloc((size_t)w * h * 4);
-									rgb2rgba(fdata, rgba, w, h);
-									LeaveCriticalSection(&image_cs);
-									push_history(rgba, w, h);
-								}
-							}
+						} else if (still) {
+							auto status = sd_opt_set_tensor(vid_opt, "init_image", still);
+							sd_tensor_free(still);
+							if (status != SD_STATUS_OK) return false;
 						}
 
-						wchar_t output_base[MAX_PATH] = {};
-						_snwprintf(output_base, MAX_PATH, L"%s%s", originalWorkingDir, L"/output");
-						CreateDirectory(output_base, 0);
-						wchar_t output_dir[MAX_PATH] = {};
-						_snwprintf(output_dir, MAX_PATH, L"%s%s", originalWorkingDir, L"/output/video");
-						CreateDirectory(output_dir, 0);
+						std::error_code ec;
+						auto dir = std::filesystem::path(originalWorkingDir) / L"output" / L"video";
+						std::filesystem::create_directories(dir, ec);
+						if (ec) { final_errors = "Cannot create video output directory."; return false; }
+						time_t now = std::time(nullptr);
+						tm date = {};
+						localtime_s(&date, &now);
+						std::wstringstream name;
+						name << std::put_time(&date, L"%Y-%m-%d %H-%M-%S");
+						auto file = dir / (name.str() + L".mp4");
+						for (int i = 1; std::filesystem::exists(file, ec); ++i)
+							file = dir / (name.str() + L"-" + std::to_wstring(i) + L".mp4");
 
-						// Save to MP4:
-						if (num_frames > 0)
-						{
-							const sd_tensor_t* first_frame = sd_result_get_image(vid_result, 0);
-							// 1. Setup Output Directory and File Path
-							std::wstringstream ss;
-							ss << output_dir << L"/";
-							ss << std::put_time(tmptr, L"%Y-%m-%d %H-%M-%S");
-							ss << L".mp4";
-							std::wstring output_file = ss.str();
+						video_output::Movie movie(w2, h2, fps, is_minimax_video && !source.empty());
+						const bool generateAudio = video_model != VIDEO_MODEL::WAN_2_2;
+						if (!source.empty() && !video_output::append_source(movie, source, file.wstring(), generateAudio)) {
+							final_errors = "Could not decode or encode the open video and its soundtrack.";
+							return false;
+						}
+						if (source.empty() && !movie.open(file.wstring(), generateAudio)) {
+							final_errors = "Could not initialize the MP4 encoder.";
+							return false;
+						}
 
-							int width = (int)sd_tensor_dim(first_frame, 1);
-							int height = (int)sd_tensor_dim(first_frame, 2);
-							UINT64 frameDuration = UINT64(10000000 / out_fps); // 100-nanosecond units
-
-							// 2. Initialize Media Foundation
-							CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-							MFStartup(MF_VERSION);
-
-							Microsoft::WRL::ComPtr<IMFSinkWriter> pSinkWriter;
-							Microsoft::WRL::ComPtr<IMFMediaType>  pMediaTypeOut;
-							Microsoft::WRL::ComPtr<IMFMediaType>  pMediaTypeIn;
-							DWORD videoStreamIndex = 0;
-							DWORD audioStreamIndex = 0;
-							uint32_t audio_channels = 0;
-							uint64_t audio_sample_count = 0;
-							const float* audio_samples = nullptr;
-							if (audio != nullptr && audio->data != nullptr && audio->sample_rate > 0)
-							{
-								audio_channels = (uint32_t)sd_tensor_dim(audio->data, 0);
-								audio_sample_count = (uint64_t)sd_tensor_dim(audio->data, 1);
-								audio_samples = (const float*)sd_tensor_data(audio->data);
+						// Ref2VA takes a paired video/audio reference, never an init_image.
+						auto condition = [&]() -> bool {
+							if (!movie.frames) return true;
+							if (!is_minimax_video) {
+								int64_t shape[] = {3, w2, h2};
+								auto t = sd_tensor_create(SD_TENSOR_U8, 3, shape, movie.last.data(), movie.last.size());
+								if (!t) return false;
+								auto status = sd_opt_set_tensor(vid_opt, "init_image", t);
+								sd_tensor_free(t);
+								return status == SD_STATUS_OK;
 							}
-							const bool has_audio = (audio_samples != nullptr && audio_channels > 0 && audio_sample_count > 0);
-
-							// 3. Create Sink Writer
-							if (SUCCEEDED(MFCreateSinkWriterFromURL(output_file.c_str(), NULL, NULL, &pSinkWriter)))
-							{
-								// 4. Set Video Output Media Type (H.264 Video in MP4)
-								MFCreateMediaType(&pMediaTypeOut);
-								pMediaTypeOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-								pMediaTypeOut->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-								pMediaTypeOut->SetUINT32(MF_MT_AVG_BITRATE, 5000000);
-								pMediaTypeOut->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-								MFSetAttributeSize(pMediaTypeOut.Get(), MF_MT_FRAME_SIZE, width, height);
-								MFSetAttributeRatio(pMediaTypeOut.Get(), MF_MT_FRAME_RATE, (UINT32)out_fps, 1);
-								MFSetAttributeRatio(pMediaTypeOut.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-								pSinkWriter->AddStream(pMediaTypeOut.Get(), &videoStreamIndex);
-
-								// 5. Set Video Input Media Type (Raw RGB24)
-								MFCreateMediaType(&pMediaTypeIn);
-								pMediaTypeIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-								pMediaTypeIn->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB24);
-								pMediaTypeIn->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-								MFSetAttributeSize(pMediaTypeIn.Get(), MF_MT_FRAME_SIZE, width, height);
-								MFSetAttributeRatio(pMediaTypeIn.Get(), MF_MT_FRAME_RATE, (UINT32)out_fps, 1);
-								MFSetAttributeRatio(pMediaTypeIn.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-								pSinkWriter->SetInputMediaType(videoStreamIndex, pMediaTypeIn.Get(), NULL);
-
-								// 6. Set Audio Stream (AAC Output, 16-bit PCM Input)
-								// Windows MF AAC Encoder MFT only supports 44100 or 48000 Hz and specific bitrates (e.g. 24000 B/s = 192 kbps).
-								bool audio_stream_ok = false;
-								uint32_t out_audio_rate = 48000;
-								std::vector<int16_t> pcm16_resampled;
-								if (has_audio)
-								{
-									out_audio_rate = (audio->sample_rate == 44100 || audio->sample_rate == 48000) ? audio->sample_rate : 48000;
-									const uint32_t out_channels = (audio_channels == 1 || audio_channels == 2) ? audio_channels : 2;
-
-									Microsoft::WRL::ComPtr<IMFMediaType> pAudioMediaTypeOut;
-									Microsoft::WRL::ComPtr<IMFMediaType> pAudioMediaTypeIn;
-
-									// Output AAC
-									MFCreateMediaType(&pAudioMediaTypeOut);
-									pAudioMediaTypeOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-									pAudioMediaTypeOut->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-									pAudioMediaTypeOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, out_channels);
-									pAudioMediaTypeOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, out_audio_rate);
-									pAudioMediaTypeOut->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-									pAudioMediaTypeOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000); // 192 kbps
-
-									// Input PCM 16-bit
-									MFCreateMediaType(&pAudioMediaTypeIn);
-									pAudioMediaTypeIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-									pAudioMediaTypeIn->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, out_channels);
-									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, out_audio_rate);
-									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, out_channels * 2);
-									pAudioMediaTypeIn->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, out_audio_rate * out_channels * 2);
-
-									if (SUCCEEDED(pSinkWriter->AddStream(pAudioMediaTypeOut.Get(), &audioStreamIndex)) &&
-										SUCCEEDED(pSinkWriter->SetInputMediaType(audioStreamIndex, pAudioMediaTypeIn.Get(), NULL)))
-									{
-										audio_stream_ok = true;
-										const uint64_t out_sample_count = (out_audio_rate == audio->sample_rate)
-											? audio_sample_count
-											: (uint64_t)((double)audio_sample_count * (double)out_audio_rate / (double)audio->sample_rate + 0.5);
-										pcm16_resampled.resize((size_t)(out_sample_count * out_channels));
-										const double ratio = (double)audio->sample_rate / (double)out_audio_rate;
-										for (uint64_t i = 0; i < out_sample_count; ++i)
-										{
-											double src_pos = (out_audio_rate == audio->sample_rate) ? (double)i : (double)i * ratio;
-											uint64_t idx0 = (uint64_t)src_pos;
-											if (idx0 >= audio_sample_count) idx0 = audio_sample_count - 1;
-											uint64_t idx1 = (idx0 + 1 < audio_sample_count) ? (idx0 + 1) : idx0;
-											float frac = (float)(src_pos - (double)idx0);
-											for (uint32_t ch = 0; ch < out_channels; ++ch)
-											{
-												uint32_t src_ch = (ch < audio_channels) ? ch : 0;
-												float s0 = audio_samples[idx0 * audio_channels + src_ch];
-												float s1 = audio_samples[idx1 * audio_channels + src_ch];
-												float sample = s0 + (s1 - s0) * frac;
-												if (sample > 1.0f) sample = 1.0f;
-												if (sample < -1.0f) sample = -1.0f;
-												pcm16_resampled[(size_t)(i * out_channels + ch)] = (int16_t)(sample * 32767.0f);
-											}
-										}
-									}
+							std::vector<const void*> chunks;
+							for (const auto& frame : movie.context) chunks.push_back(frame.data());
+							if (chunks.empty()) chunks.push_back(movie.last.data());
+							chunks.back() = movie.last.data();
+							// H3's temporal VAE accepts 5 + 17k frames at 24 fps.
+							int count = chunks.size() == 22 ? 22 : 5;
+							if ((int)chunks.size() < count) chunks.insert(chunks.begin(), count-chunks.size(), chunks.front());
+							int64_t shape[] = {3, w2, h2, count};
+							auto clip = sd_tensor_create_from_chunks(SD_TENSOR_U8, 4, shape,
+								chunks.data()+chunks.size()-count, count, movie.last.size());
+							if (!clip) return false;
+							sd_video_t ref = {clip, 24};
+							sd_tensor_t* audio = nullptr;
+							int64_t audioShape[] = {2, count*video_output::rate/24};
+							size_t size = (size_t)audioShape[1]*2;
+							if (movie.tail.size() >= size) {
+								auto start = movie.tail.data()+movie.tail.size()-size;
+								if (std::any_of(start, start+size, [](float x){ return x != 0; })) {
+									audio = sd_tensor_create(SD_TENSOR_F32, 2, audioShape, start, size*sizeof(float));
+									if (!audio) { sd_tensor_free(clip); return false; }
+									ref.audio = {video_output::rate, audio};
 								}
-
-								// 7. Start Writing
-								pSinkWriter->BeginWriting();
-
-								// Write Video Samples
-								DWORD cbBuffer = width * height * 3;
-								int stride = width * 3;
-								for (int i = 0; i < num_frames; ++i)
-								{
-									const sd_tensor_t* frame_tensor = sd_result_get_image(vid_result, (size_t)i);
-									const BYTE* frame_data = (const BYTE*)sd_tensor_data(frame_tensor);
-									Microsoft::WRL::ComPtr<IMFSample>     pSample;
-									Microsoft::WRL::ComPtr<IMFMediaBuffer> pBuffer;
-									BYTE* pData = NULL;
-
-									MFCreateMemoryBuffer(cbBuffer, &pBuffer);
-									pBuffer->Lock(&pData, NULL, NULL);
-
-									// Copy buffer: Flip bottom-up and swap RGB -> BGR
-									for (int y = 0; y < height; ++y)
-									{
-										const BYTE* srcRow = frame_data + (height - 1 - y) * stride;
-										BYTE* dstRow = pData + y * stride;
-
-										for (int x = 0; x < width; ++x)
-										{
-											int idx = x * 3;
-											dstRow[idx + 0] = srcRow[idx + 2];
-											dstRow[idx + 1] = srcRow[idx + 1];
-											dstRow[idx + 2] = srcRow[idx + 0];
-										}
-									}
-
-									pBuffer->Unlock();
-									pBuffer->SetCurrentLength(cbBuffer);
-
-									MFCreateSample(&pSample);
-									pSample->AddBuffer(pBuffer.Get());
-
-									pSample->SetSampleTime(i * frameDuration);
-									pSample->SetSampleDuration(frameDuration);
-
-									pSinkWriter->WriteSample(videoStreamIndex, pSample.Get());
-								}
-
-								// Write Audio Sample
-								if (audio_stream_ok && !pcm16_resampled.empty())
-								{
-									const uint32_t out_channels = (audio_channels == 1 || audio_channels == 2) ? audio_channels : 2;
-									const uint64_t out_sample_count = pcm16_resampled.size() / out_channels;
-									DWORD cbAudioBuffer = (DWORD)(pcm16_resampled.size() * sizeof(int16_t));
-
-									Microsoft::WRL::ComPtr<IMFSample>     pAudioSample;
-									Microsoft::WRL::ComPtr<IMFMediaBuffer> pAudioBuffer;
-									BYTE* pAudioData = NULL;
-
-									if (SUCCEEDED(MFCreateMemoryBuffer(cbAudioBuffer, &pAudioBuffer)))
-									{
-										pAudioBuffer->Lock(&pAudioData, NULL, NULL);
-										memcpy(pAudioData, pcm16_resampled.data(), cbAudioBuffer);
-										pAudioBuffer->Unlock();
-										pAudioBuffer->SetCurrentLength(cbAudioBuffer);
-
-										MFCreateSample(&pAudioSample);
-										pAudioSample->AddBuffer(pAudioBuffer.Get());
-
-										pAudioSample->SetSampleTime(0);
-										UINT64 audioDuration = out_sample_count * 10000000ULL / out_audio_rate;
-										pAudioSample->SetSampleDuration(audioDuration);
-
-										pSinkWriter->WriteSample(audioStreamIndex, pAudioSample.Get());
-									}
-								}
-
-								// 8. Finalize Writer
-								pSinkWriter->Finalize();
 							}
-							// Do not MFShutdown / CoUninitialize here — media engine needs MF to stay alive
-							// Attach video path to the last history entry so undo/redo works
-							if (history_index >= 0 && history_index < (int)history.size())
-								history[history_index].video_path = output_file;
-							// Load the written file into the in-app player on the UI thread
-							if (window)
-							{
-								wchar_t* pathCopy = (wchar_t*)malloc((output_file.size() + 1) * sizeof(wchar_t));
-								if (pathCopy)
-								{
-									wcscpy_s(pathCopy, output_file.size() + 1, output_file.c_str());
-									PostMessage(window, WM_APP + 1, 0, (LPARAM)pathCopy);
-								}
+							auto status = sd_opt_set_videos(vid_opt, "ref_videos", &ref, 1);
+							sd_tensor_free(clip);
+							if (audio) sd_tensor_free(audio);
+							movie.captureContext = false;
+							movie.context.clear();
+							movie.tail.clear();
+							return status == SD_STATUS_OK;
+						};
+
+						const bool join = movie.frames != 0;
+						// H3 references and output use its native 24 fps clock.
+						const int modelFps = is_minimax_video ? 24 : fps;
+						// Skip the shared I2V anchor or use one H3 frame as audio pre-roll.
+						const int skip = join ? 1 : 0;
+						const int needed = seconds*modelFps + skip;
+						int requested = max(needed, 5);
+						int aligned = sd_ctx_get_video_frame_count(sd_ctx, nullptr, requested);
+						while (aligned > 0 && aligned < needed && requested < needed+32)
+							aligned = sd_ctx_get_video_frame_count(sd_ctx, nullptr, ++requested);
+						if (aligned < needed || !condition()) return false;
+						sd_opt_set_int(vid_opt, "video_frames", requested);
+						sd_opt_set_int(vid_opt, "fps", modelFps);
+						sd_opt_set_int(vid_opt, "seed", seed);
+						sd_opt_set_bool(vid_opt, "vae_tiling.temporal_tiling", video_model != VIDEO_MODEL::MINIMAX_H3_SMALL || aligned > 124);
+						if (join && solVideo &&
+							(sd_opt_set_int(vid_opt, "vae_tiling.tile_size_w", 192) != SD_STATUS_OK ||
+							 sd_opt_set_int(vid_opt, "vae_tiling.tile_size_h", 192) != SD_STATUS_OK)) return false;
+						if (join && is_minimax_video) {
+							std::string continuation = "Continue immediately from the end of the reference video, preserving the motion, camera, voices and ambient sound. ";
+							sd_opt_set_string(vid_opt, "prompt", (continuation + prompt).c_str());
+						}
+						if (cancel_request.load()) return false;
+						sd_result_t* raw = nullptr;
+						auto status = sd_generate_video(sd_ctx, vid_opt, &raw);
+						std::unique_ptr<sd_result_t, PFN_sd_result_free> result(raw, sd_result_free);
+						if (status != SD_STATUS_OK || !raw || cancel_request.load()) return false;
+						const int actual = sd_result_get_fps(raw);
+						if ((actual > 0 && actual != modelFps) || sd_result_get_image_count(raw) < (size_t)needed) {
+							final_errors = "The model returned an unexpected frame rate or too few frames.";
+							return false;
+						}
+						auto audio = sd_result_get_audio(raw);
+						auto data = audio ? audio->data : nullptr;
+						const float* sound = data ? (const float*)sd_tensor_data(data) : nullptr;
+						int channels = data ? (int)sd_tensor_dim(data, 0) : 0;
+						int64_t length = data ? sd_tensor_dim(data, 1) : 0;
+						if (generateAudio && (!sound || !audio->sample_rate || channels < 1 || length < 1)) {
+							final_errors = "The model returned no usable soundtrack.";
+							return false;
+						}
+						// Trim alignment padding. Bridge the cut with a short dissolve for
+						// reference-conditioned clips, which have no exact shared keyframe.
+						const int64_t sourceSamples = movie.frames*video_output::rate/fps;
+						const auto anchor = std::move(movie.last);
+						const int blend = join ? min(fps/4, is_minimax_video ? max(1, fps/6) : 2) : 0;
+						std::vector<uint8_t> pixels((size_t)w2*h2*3);
+						for (int i = 0; i < seconds*fps; ++i) {
+							if (cancel_request.load()) return false;
+							auto frame = sd_result_get_image(raw, skip + i*modelFps/fps);
+							if (!frame || sd_tensor_dim(frame, 0) != 3) return false;
+							auto rgb = (const uint8_t*)sd_tensor_data(frame);
+							int fw = (int)sd_tensor_dim(frame, 1), fh = (int)sd_tensor_dim(frame, 2);
+							if (!rgb || fw <= 0 || fh <= 0) return false;
+							if (fw != w2 || fh != h2) {
+								if (!stbir_resize_uint8_srgb(rgb, fw, fh, 0, pixels.data(), w2, h2, 0, STBIR_RGB)) return false;
+								rgb = pixels.data();
+							}
+							if (i < blend) {
+								for (size_t j = 0; j < pixels.size(); ++j)
+									pixels[j] = (uint8_t)((anchor[j]*(blend-i) + rgb[j]*(i+1))/(blend+1));
+								rgb = pixels.data();
+							}
+							const int64_t offset = int64_t(skip)*video_output::rate/modelFps + movie.frames*video_output::rate/fps - sourceSamples;
+							auto read = [&](int j, int channel) -> float {
+								if (!sound || !channels) return 0;
+								double pos = double(offset+j)*audio->sample_rate/video_output::rate;
+								int64_t k = (int64_t)pos;
+								if (k >= length) return 0;
+								int c = channels == 1 ? 0 : channel;
+								float a = sound[k*channels+c], b = sound[min(k+1,length-1)*channels+c];
+								return a + (b-a)*float(pos-k);
+							};
+							if (!movie.frame(rgb) || !movie.soundtrack(read, join && i == 0, skip*video_output::rate/modelFps)) {
+								final_errors = "Could not write MP4 samples.";
+								return false;
 							}
 						}
-						sd_result_free(vid_result);
-					}
-					else
-					{
+						if (cancel_request.load() || !movie.finish()) return false;
+						EnterCriticalSection(&image_cs);
+						w = w2;
+						h = h2;
+						free(rgba);
+						rgba = (unsigned char*)malloc((size_t)w*h*4);
+						if (rgba) rgb2rgba(movie.last.data(), rgba, w, h);
+						LeaveCriticalSection(&image_cs);
+						push_history(rgba, w, h, false, 0, movie.path.c_str());
+						completion.video = movie.path;
+						return true;
+					};
+					HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+					bool ready = SUCCEEDED(com) && SUCCEEDED(MFStartup(MF_VERSION));
+					if ((!ready || !render()) && !cancel_request.load() && final_errors.empty()) {
+						const char* err = sd_get_last_error();
 						final_errors = progress_errors;
-						if (final_errors.empty())
-						{
-							const char* err = sd_get_last_error();
-							if (err && err[0])
-							{
-								final_errors = err;
-								append_error_log(err);
-							}
-						}
+						if (final_errors.empty()) final_errors = err && *err ? err : "Video generation or MP4 encoding failed.";
+						append_error_log(final_errors.c_str());
 					}
-					for (auto& x : sd_reference_images)
-					{
-						free(x.data);
-					}
+					if (ready) MFShutdown();
+					if (SUCCEEDED(com)) CoUninitialize();
+					sd_opt_free(vid_opt);
 				}
 				else
 				{
@@ -3321,6 +3503,10 @@ void generation()
 					}
 				}
 				sd_ctx_set_progress_callback(sd_ctx, nullptr, nullptr, nullptr);
+				{
+					std::lock_guard lock(cancelMutex);
+					activeContext = nullptr;
+				}
 				sd_ctx_free(sd_ctx);
 			}
 			else
@@ -3348,12 +3534,6 @@ void generation()
 			FreeLibrary(stable_diffusion);
 			FreeLibrary(ggml);
 		}
-
-		is_generating.store(false);
-		cancel_request.store(false);
-		sd_ctx = nullptr;
-		progress = 0;
-		if (window) PostMessage(window, WM_APP + 4, 0, 0);
 	});
 
 	SetThreadDescription((HANDLE)worker.native_handle(), L"AI");
@@ -3632,7 +3812,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				batch_count = (int)val;
 			if (read_dword(L"VideoFPS", val) && val >= 1 && val <= 120)
 				video_fps = (int)val;
-			if (read_dword(L"VideoSeconds", val) && val >= 1 && val <= 60)
+			if (read_dword(L"VideoSeconds", val) && val >= 1 && val <= video_seconds_max)
 				video_seconds = (int)val;
 			wchar_t gpuBuf[128] = {};
 			DWORD gpuSize = sizeof(gpuBuf), gpuType = 0;
@@ -3665,7 +3845,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 			wchar_t* path = (wchar_t*)lParam;
 			if (path)
 			{
-				if (load_video_file(path))
+				if (load_video_file(path) && !wParam) // generated videos open stopped
 					video_play();
 				free(path);
 				update_undo_redo_states();
@@ -3747,7 +3927,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				get_memory_status_string(mem_status, 128);
 				wchar_t text[1024] = {};
 				if (is_generating.load())
-					_snwprintf(text, sizeof(text) / sizeof(wchar_t), L"mini-ai %dx%dpx (%d%%) | %s", w2, h2, progress, mem_status);
+					_snwprintf(text, sizeof(text) / sizeof(wchar_t), L"mini-ai %dx%dpx (%d%%) | %s", w2, h2, progress.load(), mem_status);
 				else
 					_snwprintf(text, sizeof(text) / sizeof(wchar_t), L"mini-ai %dx%dpx | %s", w2, h2, mem_status);
 				SetWindowText(hWnd, text);
@@ -3970,16 +4150,16 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				if (!current_download.empty())
 				{
 					wchar_t status[4096] = {};
-					_snwprintf(status, ARRAYSIZE(status), L"Downloading model: %d%% (%d MB / %d MB)\n%s", progress, download_completed_MB, download_total_MB, current_download.c_str());
+					_snwprintf(status, ARRAYSIZE(status), L"Downloading model: %d%% (%d MB / %d MB)\n%s", progress.load(), download_completed_MB, download_total_MB, current_download.c_str());
 					draw_centered_text(status, 22, RGB(255, 255, 255), false);
 				}
-				else if (progress > 0 && progress < 100)
+				else if (progress > 0 && progress < 100 && !cancel_request.load())
 				{
 					wchar_t status[32] = {};
-					_snwprintf(status, ARRAYSIZE(status), L"%d%%", progress);
+					_snwprintf(status, ARRAYSIZE(status), L"%d%%", progress.load());
 					draw_centered_text(status, 64, RGB(255, 255, 255), true);
 				}
-				else if (!final_errors.empty())
+				else if (!is_generating.load() && !final_errors.empty())
 				{
 					int cnt = MultiByteToWideChar(CP_UTF8, 0, final_errors.c_str(), -1, nullptr, 0);
 					std::wstring wstr(cnt, 0);
@@ -5010,7 +5190,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 	SendMessage(hBtnGenerate, WM_SETFONT, (WPARAM)hGenFont, TRUE);
 
 	// Video settings bar (visible only in video mode): editable dropdowns for framerate and length
-	hSettingsFont = CreateFont(24, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+	hSettingsFont = CreateFont(20, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 	hLblVideoFps = CreateWindow(L"STATIC", L"FPS:", WS_CHILD | SS_LEFT | SS_CENTERIMAGE, 0, 0, 0, 0, window, NULL, hInstance, NULL);
 	hCmbVideoFps = CreateWindow(L"COMBOBOX", NULL, WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN | CBS_AUTOHSCROLL, 0, 0, 100, 300, window, (HMENU)IDC_VIDEO_FPS_COMBO, hInstance, NULL);
 	hLblVideoSeconds = CreateWindow(L"STATIC", L"Seconds:", WS_CHILD | SS_LEFT | SS_CENTERIMAGE, 0, 0, 0, 0, window, NULL, hInstance, NULL);
@@ -5075,7 +5255,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 	AddToolTip(window, hBtnRedo, L"Next image");
 	AddToolTip(window, hBtnGenerate, L"Generate Image from Prompt (Ctrl+Enter). If there is already an image, it will be used as input to generation");
 	AddToolTip(window, hCmbVideoFps, L"Video framerate (frames per second). Pick a preset or type a custom value (1-120)");
-	AddToolTip(window, hCmbVideoSeconds, L"Video length in seconds. Pick a preset or type a custom value (1-60)");
+	AddToolTip(window, hCmbVideoSeconds, L"Seconds to generate in one pass (1-60). An open video is kept at the beginning.");
 
 	update_undo_redo_states();
 
