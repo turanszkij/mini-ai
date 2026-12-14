@@ -2163,7 +2163,7 @@ void generation()
 			? (edit_model == EDIT_MODEL::QWEN_IMAGE_2_1 ? IMAGE_MODEL::QWEN_IMAGE_2_1 : IMAGE_MODEL::FLUX2_KLEIN_9B)
 			: image_model;
 		const bool use_omni = mode != MODE::VIDEO && active_image_model == IMAGE_MODEL::QWEN_IMAGE_2_1;
-		std::string negative_prompt = use_omni ? " " : "ugly, deformed, bad anatomy, extra limbs, poorly drawn hands, missing fingers, blurry, low quality, worst quality, text, watermark, signature, jpeg artifacts";
+		std::string negative_prompt = use_omni ? "" : "ugly, deformed, bad anatomy, extra limbs, poorly drawn hands, missing fingers, blurry, low quality, worst quality, text, watermark, signature, jpeg artifacts";
 		wchar_t negative_prompt_path[MAX_PATH] = {};
 		_snwprintf(negative_prompt_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/negative_prompt.txt");
 		std::ifstream negative_prompt_file(negative_prompt_path, std::ios::binary);
@@ -2873,6 +2873,7 @@ void generation()
 			LINK_DLL_FUNCTION(sd_opt_set_tensor, stable_diffusion);
 			LINK_DLL_FUNCTION(sd_opt_set_tensors, stable_diffusion);
 			LINK_DLL_FUNCTION(sd_opt_set_floats, stable_diffusion);
+			LINK_DLL_FUNCTION(sd_opt_set_loras, stable_diffusion);
 			LINK_DLL_FUNCTION(sd_tensor_create, stable_diffusion);
 			LINK_DLL_FUNCTION(sd_tensor_free, stable_diffusion);
 			LINK_DLL_FUNCTION(sd_tensor_rank, stable_diffusion);
@@ -2976,6 +2977,7 @@ void generation()
 			wchar_t t5xxl_path[MAX_PATH] = {};
 			wchar_t text_encoder_path[MAX_PATH] = {};
 			wchar_t diffusion_model_path[MAX_PATH] = {};
+			char u8_turbo_path[MAX_PATH] = {};
 			wchar_t llm_vision_model_path[MAX_PATH] = {};
 			wchar_t clip_vision_model_path[MAX_PATH] = {};
 			wchar_t embeddings_connectors_path[MAX_PATH] = {};
@@ -3081,6 +3083,10 @@ void generation()
 				EnsureModelExists(L"https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors?download=true", vae_path, 675509688ULL);
 				EnsureModelExists(L"https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf?download=true", text_encoder_path, 5027784800ULL);
 				EnsureModelExists(L"https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized/resolve/main/qwen-image-2.1-step90000-Q4_K_M.gguf?download=true", diffusion_model_path, 4474346272ULL);
+				wchar_t turbo_path[MAX_PATH] = {};
+				_snwprintf(turbo_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/chatrlabs-omni-turbo-8step-fp32.safetensors");
+				EnsureModelExists(L"https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1/resolve/main/chatrlabs-omni-turbo-8step-fp32.safetensors?download=true", turbo_path, 671148320ULL);
+				WideCharToMultiByte(CP_UTF8, 0, turbo_path, -1, u8_turbo_path, MAX_PATH, nullptr, nullptr);
 
 				if (mode == MODE::IMAGE_EDIT)
 				{
@@ -3147,6 +3153,8 @@ void generation()
 			sd_opt_set_string(ctx_opt, "conv_direct_mode", "off");
 			sd_opt_set_bool(ctx_opt, "diffusion_flash_attn", true);
 			sd_opt_set_bool(ctx_opt, "run_once", true);
+			if (use_omni)
+				sd_opt_set_string(ctx_opt, "lora_apply_mode", "at_runtime");
 
 			const bool is_minimax_video = (mode == MODE::VIDEO && (video_model == VIDEO_MODEL::MINIMAX_H3 || video_model == VIDEO_MODEL::MINIMAX_H3_SMALL));
 			if (is_minimax_video)
@@ -3459,6 +3467,7 @@ void generation()
 				else
 				{
 					sd_img_gen_opt_t* img_opt = sd_img_gen_opt_create();
+					sd_status_t img_status = SD_STATUS_OK;
 					// Qwen Image 2.1 requires multiples of 32 even for custom window sizes.
 					sd_opt_set_int(img_opt, "width", use_omni ? (w2 + 31) / 32 * 32 : w2);
 					sd_opt_set_int(img_opt, "height", use_omni ? (h2 + 31) / 32 * 32 : h2);
@@ -3479,10 +3488,11 @@ void generation()
 					}
 					else if (use_omni)
 					{
-						sd_opt_set_string(img_opt, "sample.method", "er_sde");
+						// Omni Turbo uses Euler and CFG 1.0, shared with the defaults above.
 						sd_opt_set_string(img_opt, "sample.scheduler", "simple");
-						sd_opt_set_int(img_opt, "sample.steps", 35);
-						sd_opt_set_float(img_opt, "sample.guidance.txt_cfg", 5.0);
+						sd_opt_set_int(img_opt, "sample.steps", 8);
+						const sd_lora_t turbo = { false, 1.0f, u8_turbo_path };
+						img_status = sd_opt_set_loras(img_opt, "loras", &turbo, 1);
 					}
 					else if (active_image_model == IMAGE_MODEL::Z_IMAGE_TURBO)
 					{
@@ -3540,7 +3550,8 @@ void generation()
 
 					sd_result_t* img_result = nullptr;
 					set_progress(L"Generating image");
-					sd_status_t img_status = sd_generate_image(sd_ctx, img_opt, &img_result);
+					if (img_status == SD_STATUS_OK)
+						img_status = sd_generate_image(sd_ctx, img_opt, &img_result);
 					sd_opt_free(img_opt);
 					if (img_status == SD_STATUS_OK && img_result != nullptr)
 					{
