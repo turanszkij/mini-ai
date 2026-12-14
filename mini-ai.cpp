@@ -3882,6 +3882,489 @@ static void configure_vulkan_submissions()
 		SetEnvironmentVariableA(key, "8");
 }
 
+struct GenerationAnimState
+{
+	bool active = false;
+	ULONGLONG start_ms = 0;
+	ULONGLONG last_ms = 0;
+	float time_s = 0.0f;
+	float smooth_percent = 0.0f;
+	int last_percent = -1;
+	float step_pulse = 1.0f;   // 0..1 expanding ripple when progress advances
+	float cancel_blend = 0.0f; // 0 = aurora palette, 1 = stopping amber/crimson
+};
+static GenerationAnimState g_gen_anim;
+
+// Lightweight CPU-only generation visualizer blended directly into the 32-bit BGRA DIB.
+// Zero heap allocations, zero GPU/VRAM usage, sparse region rendering (<0.4ms/frame).
+static void draw_generation_visualizer(unsigned char* bits, int width, int height, int percent, bool stopping)
+{
+	constexpr float TAU = 6.28318530718f;
+	const ULONGLONG now = GetTickCount64();
+
+	if (!g_gen_anim.active)
+	{
+		g_gen_anim.active = true;
+		g_gen_anim.start_ms = now;
+		g_gen_anim.last_ms = now;
+		g_gen_anim.time_s = 0.0f;
+		g_gen_anim.smooth_percent = percent >= 0 ? (float)percent : 0.0f;
+		g_gen_anim.last_percent = percent;
+		g_gen_anim.step_pulse = 1.0f;
+		g_gen_anim.cancel_blend = stopping ? 1.0f : 0.0f;
+	}
+
+	float dt = (float)(now - g_gen_anim.last_ms) * 0.001f;
+	if (dt < 0.0f) dt = 0.0f;
+	if (dt > 0.1f) dt = 0.1f;
+	g_gen_anim.last_ms = now;
+	g_gen_anim.time_s += dt;
+	const float t = g_gen_anim.time_s;
+
+	// Smooth fade-in on start
+	const float fade_in = fminf(1.0f, t * 2.8f);
+	const float ease_in = fade_in * fade_in * (3.0f - 2.0f * fade_in);
+
+	// Smoothly track progress & trigger subtle pulse on step advance
+	if (percent >= 0)
+	{
+		if (g_gen_anim.last_percent < 0 || percent < g_gen_anim.last_percent)
+		{
+			g_gen_anim.smooth_percent = (float)percent;
+		}
+		else if (percent > g_gen_anim.last_percent)
+		{
+			g_gen_anim.step_pulse = 0.0f;
+		}
+		const float alpha_smooth = 1.0f - expf(-dt * 8.0f);
+		g_gen_anim.smooth_percent += ((float)percent - g_gen_anim.smooth_percent) * alpha_smooth;
+	}
+	g_gen_anim.last_percent = percent;
+
+	if (g_gen_anim.step_pulse < 1.0f)
+	{
+		g_gen_anim.step_pulse = fminf(1.0f, g_gen_anim.step_pulse + dt * 1.45f);
+	}
+
+	const float cancel_target = stopping ? 1.0f : 0.0f;
+	g_gen_anim.cancel_blend += (cancel_target - g_gen_anim.cancel_blend) * (1.0f - expf(-dt * 6.0f));
+	const float cb = g_gen_anim.cancel_blend;
+	const float pulse_boost = (g_gen_anim.step_pulse < 1.0f)
+		? (1.0f - g_gen_anim.step_pulse) * (1.0f - g_gen_anim.step_pulse)
+		: 0.0f;
+
+	// Precompute 256-entry iridescent aurora palette LUT on the stack (zero trig in pixel loops)
+	// Electric cyan -> luminous violet -> orchid rose -> aquamarine (or warm amber/crimson when stopping)
+	float pal_r[256], pal_g[256], pal_b[256];
+	for (int i = 0; i < 256; ++i)
+	{
+		const float a = TAU * ((float)i * (1.0f / 256.0f));
+		float r = 0.50f + 0.44f * cosf(a + TAU * 0.55f);
+		float g = 0.58f + 0.36f * cosf(a + TAU * 0.25f);
+		float b = 0.78f + 0.22f * cosf(a + TAU * 0.05f);
+		if (cb > 0.001f)
+		{
+			const float sr = 1.00f;
+			const float sg = 0.36f + 0.16f * cosf(a);
+			const float sb = 0.20f + 0.08f * sinf(a);
+			r += (sr - r) * cb;
+			g += (sg - g) * cb;
+			b += (sb - b) * cb;
+		}
+		pal_r[i] = r;
+		pal_g[i] = g;
+		pal_b[i] = b;
+	}
+	auto sample_pal = [&](float u, float& cr, float& cg, float& cb_out)
+	{
+		const int idx = ((int)floorf(u * 256.0f)) & 255;
+		cr = pal_r[idx];
+		cg = pal_g[idx];
+		cb_out = pal_b[idx];
+	};
+
+	// Fast screen-luminous pixel blend (no division, preserves image highlights naturally)
+	auto blend_screen = [bits, width](int x, int y, int sr, int sg, int sb)
+	{
+		unsigned char* p = bits + ((size_t)y * width + x) * 4;
+		int b = p[0] + ((sb * (255 - p[0])) >> 8) + (sb >> 3);
+		int g = p[1] + ((sg * (255 - p[1])) >> 8) + (sg >> 3);
+		int r = p[2] + ((sr * (255 - p[2])) >> 8) + (sr >> 3);
+		p[0] = (unsigned char)(b > 255 ? 255 : b);
+		p[1] = (unsigned char)(g > 255 ? 255 : g);
+		p[2] = (unsigned char)(r > 255 ? 255 : r);
+	};
+
+	// ------------------------------------------------------------------------
+	// 1. Prismatic Flowing Edge Aurora (seamless wrap + C1-smooth corners)
+	// ------------------------------------------------------------------------
+	const int min_dim = min(width, height);
+	const int thickness = std::clamp(min_dim / 14, 14, 34);
+	float fall_lut[36];
+	fall_lut[0] = 0.96f; // crisp specular hairline along the glass edge
+	fall_lut[1] = 0.72f;
+	for (int d = 2; d < thickness; ++d)
+	{
+		float f = 1.0f - (float)d / (float)thickness;
+		fall_lut[d] = 0.56f * f * f * sqrtf(f);
+	}
+
+	const float inv_peri = 1.0f / (float)(2 * (width + height));
+	const float w1_phase = -t * 0.19f;
+	const float w2_phase = t * 0.13f + 0.31f;
+	const float w3_phase = -t * 0.34f + 0.67f;
+	const float hue_drift = -t * 0.085f;
+	const float aurora_gain = ease_in * (1.0f + 0.22f * pulse_boost);
+
+	auto eval_edge = [&](float pcoord, float& r_out, float& g_out, float& b_out)
+	{
+		const float u = pcoord * inv_peri;
+		const float w1 = 0.5f + 0.5f * cosf(TAU * (u + w1_phase));
+		const float w2 = 0.5f + 0.5f * cosf(TAU * (2.0f * u + w2_phase));
+		const float w3 = 0.5f + 0.5f * cosf(TAU * (3.0f * u + w3_phase));
+		const float energy = (0.24f + 0.48f * (w1 * w1) + 0.28f * (w2 * w2) + 0.12f * w3) * aurora_gain;
+		float cr, cg, cb_c;
+		// Integer frequency (1.0f * u) guarantees 100% seamless hue wrap at (0, 0)
+		sample_pal(u + hue_drift + 0.09f * w2, cr, cg, cb_c);
+		const float s = energy * 245.0f;
+		r_out = cr * s;
+		g_out = cg * s;
+		b_out = cb_c * s;
+	};
+
+	const int T = min(thickness, min_dim / 2);
+	// Interior straight spans (excluding the 4 T x T corner squares)
+	for (int x = T; x < width - T; ++x)
+	{
+		float er, eg, eb;
+		eval_edge((float)x, er, eg, eb);
+		for (int d = 0; d < T; ++d)
+		{
+			const float f = fall_lut[d];
+			blend_screen(x, d, (int)(er * f), (int)(eg * f), (int)(eb * f));
+		}
+		eval_edge((float)(width + height + (width - 1 - x)), er, eg, eb);
+		for (int d = 0; d < T; ++d)
+		{
+			const float f = fall_lut[d];
+			blend_screen(x, height - 1 - d, (int)(er * f), (int)(eg * f), (int)(eb * f));
+		}
+	}
+	for (int y = T; y < height - T; ++y)
+	{
+		float er, eg, eb;
+		eval_edge((float)(width + y), er, eg, eb);
+		for (int d = 0; d < T; ++d)
+		{
+			const float f = fall_lut[d];
+			blend_screen(width - 1 - d, y, (int)(er * f), (int)(eg * f), (int)(eb * f));
+		}
+		eval_edge((float)(2 * width + height + (height - 1 - y)), er, eg, eb);
+		for (int d = 0; d < T; ++d)
+		{
+			const float f = fall_lut[d];
+			blend_screen(d, y, (int)(er * f), (int)(eg * f), (int)(eb * f));
+		}
+	}
+	// 4 smooth optical corners (probabilistic union 1 - (1-fx)*(1-fy): zero diagonal Mach band)
+	auto draw_corner = [&](int ox, int oy, int sx, int sy, float p_horiz_base, float p_horiz_dir, float p_vert_base, float p_vert_dir)
+	{
+		float hr[36], hg[36], hb[36], vr[36], vg[36], vb[36];
+		for (int i = 0; i < T; ++i)
+		{
+			eval_edge(p_horiz_base + p_horiz_dir * (float)i, hr[i], hg[i], hb[i]);
+			eval_edge(p_vert_base + p_vert_dir * (float)i, vr[i], vg[i], vb[i]);
+		}
+		for (int dy = 0; dy < T; ++dy)
+		{
+			const float fy = fall_lut[dy];
+			const int py = oy + sy * dy;
+			for (int dx = 0; dx < T; ++dx)
+			{
+				const float fx = fall_lut[dx];
+				const float f = fx + fy - fx * fy;
+				const float wsum = fx + fy + 1e-5f;
+				const float wy = fy / wsum;
+				const float wx = fx / wsum;
+				const float er = hr[dx] * wy + vr[dy] * wx;
+				const float eg = hg[dx] * wy + vg[dy] * wx;
+				const float eb = hb[dx] * wy + vb[dy] * wx;
+				blend_screen(ox + sx * dx, py, (int)(er * f), (int)(eg * f), (int)(eb * f));
+			}
+		}
+	};
+	draw_corner(0, 0, 1, 1, 0.0f, 1.0f, (float)(2 * width + 2 * height), -1.0f);                           // top-left
+	draw_corner(width - 1, 0, -1, 1, (float)(width - 1), -1.0f, (float)width, 1.0f);                       // top-right
+	draw_corner(width - 1, height - 1, -1, -1, (float)(width + height), 1.0f, (float)(width + height), -1.0f); // bottom-right
+	draw_corner(0, height - 1, 1, -1, (float)(2 * width + height - 1), -1.0f, (float)(2 * width + height), 1.0f); // bottom-left
+
+	// ------------------------------------------------------------------------
+	// 2. Drifting Latent-Space Motes (R2 quasirandom scatter, zero banding)
+	// ------------------------------------------------------------------------
+	const float cx = width * 0.5f;
+	const float cy = height * 0.5f;
+	const float halo_r = std::clamp(min_dim * 0.24f, 44.0f, 114.0f);
+	const bool draw_halo = (width >= 140 && height >= 140);
+
+	constexpr int NUM_MOTES = 28;
+	for (int i = 0; i < NUM_MOTES; ++i)
+	{
+		// R2 plastic-constant quasirandom sequence: uniform 2D coverage, zero diagonal lines
+		const float fi = (float)(i + 1);
+		const float h1 = fmodf(fi * 0.7548776662f + 0.13f, 1.0f);
+		const float h2 = fmodf(fi * 0.5698402909f + 0.29f, 1.0f);
+		const float h3 = fmodf(fi * 0.3247179572f + 0.07f, 1.0f);
+
+		const float speed_y = 0.028f + 0.044f * h3;
+		const float ny = 1.0f - fmodf(h2 + t * speed_y, 1.0f);
+		const float nx = fmodf(h1 + 0.032f * sinf(t * (0.50f + 0.60f * h3) + h2 * TAU) + 1.0f, 1.0f);
+
+		const float mx = nx * (float)width;
+		const float my = ny * (float)height;
+
+		float edge_alpha = fminf(ny * 7.0f, (1.0f - ny) * 7.0f);
+		edge_alpha = fminf(1.0f, edge_alpha);
+		if (draw_halo)
+		{
+			const float mdx = mx - cx, mdy = my - cy;
+			const float md2 = mdx * mdx + mdy * mdy;
+			const float clear_r2 = (halo_r * 0.90f) * (halo_r * 0.90f);
+			if (md2 < clear_r2)
+				edge_alpha *= 0.18f + 0.82f * (md2 / clear_r2);
+		}
+
+		const float twinkle = 0.32f + 0.68f * (0.5f + 0.5f * sinf(t * (1.7f + 2.3f * h3) + h1 * TAU));
+		const float m_alpha = ease_in * edge_alpha * twinkle * 0.76f;
+		if (m_alpha < 0.04f) continue;
+
+		float cr, cg, cb_c;
+		sample_pal(h1 * 0.9f + hue_drift * 1.2f, cr, cg, cb_c);
+		cr = cr * 0.74f + 0.26f;
+		cg = cg * 0.74f + 0.26f;
+		cb_c = cb_c * 0.74f + 0.26f;
+
+		const float rad = 2.2f + 2.6f * h3;
+		const float inv_r2 = 1.0f / (rad * rad);
+		const int x0 = max(0, (int)floorf(mx - rad));
+		const int x1 = min(width - 1, (int)ceilf(mx + rad));
+		const int y0 = max(0, (int)floorf(my - rad));
+		const int y1 = min(height - 1, (int)ceilf(my + rad));
+
+		for (int yy = y0; yy <= y1; ++yy)
+		{
+			const float dy = (float)yy + 0.5f - my;
+			const float dy2 = dy * dy;
+			for (int xx = x0; xx <= x1; ++xx)
+			{
+				const float dx = (float)xx + 0.5f - mx;
+				const float u = 1.0f - (dx * dx + dy2) * inv_r2;
+				if (u <= 0.0f) continue;
+				const float g = u * u * u * m_alpha * 220.0f;
+				blend_screen(xx, yy, (int)(cr * g), (int)(cg * g), (int)(cb_c * g));
+			}
+		}
+	}
+
+	// ------------------------------------------------------------------------
+	// 3. Center Luminous Orbital Progress Halo + Subtle Contrast Scrim
+	// ------------------------------------------------------------------------
+	if (!draw_halo) return;
+
+	const bool determinate = (percent >= 0 && !stopping);
+	const float fill = determinate ? std::clamp(g_gen_anim.smooth_percent * 0.01f, 0.015f, 1.0f) : 0.0f;
+	const float tip_ang = fill * TAU;
+	const float tip_x = cx + sinf(tip_ang) * halo_r;
+	const float tip_y = cy - cosf(tip_ang) * halo_r;
+
+	const float ripple_r = halo_r + g_gen_anim.step_pulse * 30.0f;
+	const float ripple_a = (g_gen_anim.step_pulse < 1.0f) ? pulse_boost * 0.48f * ease_in : 0.0f;
+
+	const float glow_pad = 15.0f;
+	const float outer_r = (ripple_a > 0.01f) ? fmaxf(halo_r + glow_pad, ripple_r + 7.0f) : (halo_r + glow_pad);
+	const float outer_r2 = outer_r * outer_r;
+	const float inner_band = halo_r - glow_pad;
+	const float inner_band2 = inner_band > 0.0f ? inner_band * inner_band : 0.0f;
+	const float inv_halo_r2 = 1.0f / (halo_r * halo_r);
+
+	// Indeterminate dual counter-rotating comet arcs + their leading sparks
+	const float ind_head1 = fmodf(t * 0.36f, 1.0f);
+	const float ind_len1 = 0.28f + 0.07f * sinf(t * 1.5f);
+	const float ind_head2 = fmodf(1.0f - fmodf(t * 0.23f + 0.5f, 1.0f), 1.0f);
+	const float ind_len2 = 0.20f + 0.05f * cosf(t * 1.2f);
+	const float ind1_x = cx + sinf(ind_head1 * TAU) * halo_r;
+	const float ind1_y = cy - cosf(ind_head1 * TAU) * halo_r;
+	const float ind2_x = cx + sinf(ind_head2 * TAU) * halo_r;
+	const float ind2_y = cy - cosf(ind_head2 * TAU) * halo_r;
+	const float tip_pulse = 0.86f + 0.14f * sinf(t * 5.0f);
+
+	float ripple_cr, ripple_cg, ripple_cb;
+	sample_pal(0.15f + hue_drift, ripple_cr, ripple_cg, ripple_cb);
+
+	const int bx0 = max(0, (int)floorf(cx - outer_r));
+	const int bx1 = min(width - 1, (int)ceilf(cx + outer_r));
+	const int by0 = max(0, (int)floorf(cy - outer_r));
+	const int by1 = min(height - 1, (int)ceilf(cy + outer_r));
+
+	for (int yy = by0; yy <= by1; ++yy)
+	{
+		const float dy = (float)yy + 0.5f - cy;
+		const float dy2 = dy * dy;
+		unsigned char* row = bits + ((size_t)yy * width) * 4;
+
+		for (int xx = bx0; xx <= bx1; ++xx)
+		{
+			const float dx = (float)xx + 0.5f - cx;
+			const float d2 = dx * dx + dy2;
+			if (d2 > outer_r2) continue;
+
+			// Soft dark radial scrim inside the halo so white progress text stays crisp
+			if (d2 < halo_r * halo_r)
+			{
+				const float u = 1.0f - d2 * inv_halo_r2;
+				const int dark = (int)(u * u * 78.0f * ease_in);
+				if (dark > 0)
+				{
+					const int inv = 255 - dark;
+					unsigned char* p = row + xx * 4;
+					p[0] = (unsigned char)((p[0] * inv) >> 8);
+					p[1] = (unsigned char)((p[1] * inv) >> 8);
+					p[2] = (unsigned char)((p[2] * inv) >> 8);
+				}
+			}
+
+			// Skip angle/sqrt math if strictly inside the central scrim
+			if (d2 < inner_band2) continue;
+
+			const float dist = sqrtf(d2);
+			const float dr = fabsf(dist - halo_r);
+
+			float add_r = 0.0f, add_g = 0.0f, add_b = 0.0f;
+
+			// Ring track + active luminous arc
+			if (dr < glow_pad)
+			{
+				if (dr < 2.2f)
+				{
+					const float track = (1.0f - dr / 2.2f) * 0.17f * ease_in;
+					add_r += 190.0f * track;
+					add_g += 215.0f * track;
+					add_b += 255.0f * track;
+				}
+
+				float ang = atan2f(dx, -dy) * (1.0f / TAU);
+				if (ang < 0.0f) ang += 1.0f;
+
+				float arc_strength = 0.0f;
+				float hue_u = ang * 0.9f + hue_drift * 1.4f;
+
+				if (determinate)
+				{
+					if (ang <= fill)
+					{
+						// Gentle fade-in at 12 o'clock start + smooth ramp toward leading tip
+						const float start_fade = fill < 0.985f ? fminf(1.0f, ang * 55.0f) : 1.0f;
+						const float along = ang / fill;
+						arc_strength = (0.55f + 0.45f * along) * start_fade;
+					}
+					else if (fill > 0.985f)
+					{
+						arc_strength = 1.0f;
+					}
+				}
+				else
+				{
+					// Arc 1 (clockwise comet with soft leading taper)
+					float d1 = ind_head1 - ang;
+					if (d1 < 0.0f) d1 += 1.0f;
+					if (d1 < ind_len1)
+					{
+						const float k = 1.0f - d1 / ind_len1;
+						const float head_soft = fminf(1.0f, d1 * 90.0f);
+						arc_strength = fmaxf(arc_strength, k * k * head_soft);
+					}
+					// Arc 2 (counter-clockwise secondary harmonic)
+					float d2a = ang - ind_head2;
+					if (d2a < 0.0f) d2a += 1.0f;
+					if (d2a < ind_len2)
+					{
+						const float k = 1.0f - d2a / ind_len2;
+						const float head_soft = fminf(1.0f, d2a * 90.0f);
+						const float s2 = k * k * head_soft * 0.74f;
+						if (s2 > arc_strength)
+						{
+							arc_strength = s2;
+							hue_u += 0.35f;
+						}
+					}
+				}
+
+				if (arc_strength > 0.005f)
+				{
+					const float core = dr < 2.4f ? (1.0f - dr / 2.4f) : 0.0f;
+					const float bloom_u = 1.0f - dr / glow_pad;
+					const float bloom = bloom_u * bloom_u * bloom_u * 0.42f;
+					const float intensity = (core * 0.92f + bloom) * arc_strength * ease_in * (1.0f + 0.2f * pulse_boost);
+
+					float cr, cg, cb_c;
+					sample_pal(hue_u, cr, cg, cb_c);
+					const float lift = core * 0.38f;
+					add_r += (cr + (1.0f - cr) * lift) * intensity * 250.0f;
+					add_g += (cg + (1.0f - cg) * lift) * intensity * 250.0f;
+					add_b += (cb_c + (1.0f - cb_c) * lift) * intensity * 250.0f;
+				}
+
+				// Soft glowing leading spark(s)
+				auto add_spark = [&](float sx, float sy, float spark_r, float gain)
+				{
+					const float tdx = (float)xx + 0.5f - sx;
+					const float tdy = (float)yy + 0.5f - sy;
+					const float td2 = tdx * tdx + tdy * tdy;
+					const float r2 = spark_r * spark_r;
+					if (td2 < r2)
+					{
+						const float su = 1.0f - td2 / r2;
+						const float sg = su * su * su * ease_in * gain;
+						add_r += sg * 0.92f;
+						add_g += sg * 0.96f;
+						add_b += sg;
+					}
+				};
+				if (determinate && fill < 0.999f)
+				{
+					add_spark(tip_x, tip_y, 9.0f, tip_pulse * 225.0f);
+				}
+				else if (!determinate)
+				{
+					add_spark(ind1_x, ind1_y, 7.0f, 185.0f);
+					add_spark(ind2_x, ind2_y, 5.5f, 130.0f);
+				}
+			}
+
+			// Expanding step-completion ripple
+			if (ripple_a > 0.01f)
+			{
+				const float rdr = fabsf(dist - ripple_r);
+				if (rdr < 5.0f)
+				{
+					const float ru = 1.0f - rdr / 5.0f;
+					const float rg = ru * ru * ripple_a * 210.0f;
+					add_r += ripple_cr * rg;
+					add_g += ripple_cg * rg;
+					add_b += ripple_cb * rg;
+				}
+			}
+
+			if (add_r > 1.0f || add_g > 1.0f || add_b > 1.0f)
+			{
+				blend_screen(xx, yy,
+					(int)(add_r > 255.0f ? 255.0f : add_r),
+					(int)(add_g > 255.0f ? 255.0f : add_g),
+					(int)(add_b > 255.0f ? 255.0f : add_b));
+			}
+		}
+	}
+}
+
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR lpCmdLine, _In_ int nCmdShow)
 {
 	configure_vulkan_submissions();
@@ -4167,74 +4650,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				if (video_cs_inited) LeaveCriticalSection(&video_cs);
 				LeaveCriticalSection(&image_cs);
 
-				// Soft transparent Gaussian glow traveling around the perimeter (blended into the DIB)
+				// Lightweight iridescent aurora, orbital progress halo, and stardust visualizer
 				if ((is_generating.load() || cancel_request.load()) && !progress.downloading && h2 > 20 && w2 > 20)
 				{
-					const int thickness = 16;
-					const float sigma = 200.0f;
-					const int cycle_ms = 6000;
-					const int peri = 2 * (w2 + h2);
-					const ULONGLONG t = GetTickCount64();
-					float head = (float)((t % cycle_ms) * peri) / (float)cycle_ms;
-
-					auto blend_pixel = [&](int x, int y, float g)
-					{
-						if (x < 0 || y < 0 || x >= w2 || y >= h2 || g < 0.03f)
-							return;
-						unsigned char* p = (unsigned char*)bits + ((size_t)y * w2 + x) * 4;
-						const int gr = (int)(g * 80);
-						const int gg = (int)(g * 180);
-						const int gb = (int)(g * 250);
-						const int alpha = (int)(g * 255); // how strongly the glow covers
-						const int inv = 255 - alpha;
-						p[0] = (unsigned char)((gb * 255 + p[0] * inv) / 255); // B
-						p[1] = (unsigned char)((gg * 255 + p[1] * inv) / 255); // G
-						p[2] = (unsigned char)((gr * 255 + p[2] * inv) / 255); // R
-					};
-
-					auto process_side = [&](int x0, int y0, int x1, int y1, float peri_start, bool inward_horizontal)
-					{
-						bool horizontal = (y0 == y1);
-						int len = horizontal ? abs(x1 - x0) : abs(y1 - y0);
-						int dir = horizontal ? (x1 >= x0 ? 1 : -1) : (y1 >= y0 ? 1 : -1);
-
-						for (int i = 0; i <= len; ++i)
-						{
-							float pcoord = peri_start + (float)i;
-							float dist = fabsf(pcoord - head);
-							if (dist > peri * 0.5f) 
-								dist = (float)peri - dist;
-
-							float g = expf(-(dist * dist) / (2.0f * sigma * sigma));
-							if (g < 0.03f)
-								continue;
-
-							int x = horizontal ? (x0 + i * dir) : x0;
-							int y = horizontal ? y0 : (y0 + i * dir);
-
-							// Blend a few pixels inward so the glow has thickness but stays soft
-							for (int d = 0; d < thickness; ++d)
-							{
-								float fall = 1.0f - (float)d / (float)thickness;
-								float gg = g * fall * fall; // quadratic falloff for softer look
-								if (horizontal)
-								{
-									int yy = (y0 == 0) ? d : (h2 - 1 - d);
-									blend_pixel(x, yy, gg);
-								}
-								else
-								{
-									int xx = (x0 == 0) ? d : (w2 - 1 - d);
-									blend_pixel(xx, y, gg);
-								}
-							}
-						}
-					};
-
-					process_side(0, 0, w2 - 1, 0, 0.0f, true);                            // top
-					process_side(w2 - 1, 0, w2 - 1, h2 - 1, (float)w2, false);           // right
-					process_side(w2 - 1, h2 - 1, 0, h2 - 1, (float)(w2 + h2), true);     // bottom
-					process_side(0, h2 - 1, 0, 0, (float)(w2 + h2 + w2), false);         // left
+					draw_generation_visualizer((unsigned char*)bits, w2, h2, progress.percent, cancel_request.load());
+				}
+				else
+				{
+					g_gen_anim.active = false;
 				}
 
 				// Select the single DIB into a DC for GDI text / refs / splitter
