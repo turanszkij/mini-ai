@@ -3474,7 +3474,8 @@ void generation()
 					sd_opt_set_int(img_opt, "seed", seed);
 					sd_opt_set_float(img_opt, "strength", 1.0);
 					sd_opt_set_int(img_opt, "batch_count", batch_count);
-					sd_opt_set_bool(img_opt, "vae_tiling.enabled", true); // reduces memory usage in VAE decode pass, but slower processing
+					// Avoid tile seams in Qwen Image 2.1 generation and editing.
+					sd_opt_set_bool(img_opt, "vae_tiling.enabled", !use_omni);
 					sd_opt_set_string(img_opt, "prompt", prompt.c_str());
 					sd_opt_set_string(img_opt, "negative_prompt", negative_prompt.c_str());
 
