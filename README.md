@@ -17,7 +17,6 @@ Made in C++ and WinAPI, no external dependencies.
     - Flux 2 Klein
     - Qwen Image 2.1
 - Ask: enter a text and the AI will answer, also supports reference images
-    - Qwen 3 VL
     - Qwen 3.8
     - Gemma 4
 - Video: generate a video from text prompt, and/or from the reference images

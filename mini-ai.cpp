@@ -224,11 +224,10 @@ static EDIT_MODEL edit_model = EDIT_MODEL::FLUX2_KLEIN_9B;
 
 enum class TEXT_MODEL
 {
-	QWEN_3_VL,
-	QWEN_3_8,
-	GEMMA_4,
+	QWEN_3_8 = 1, // Keep saved TextModel IDs stable.
+	GEMMA_4 = 2,
 };
-static TEXT_MODEL text_model = TEXT_MODEL::QWEN_3_VL;
+static TEXT_MODEL text_model = TEXT_MODEL::QWEN_3_8;
 
 enum class VIDEO_MODEL
 {
@@ -2492,26 +2491,24 @@ void generation()
 			wchar_t model_path[MAX_PATH] = {};
 			char u8_model_path[MAX_PATH] = {};
 
-			if (text_model == TEXT_MODEL::QWEN_3_VL)
+			if (text_model == TEXT_MODEL::QWEN_3_8)
 			{
-				_snwprintf(model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen3VL-4B-Instruct-Q4_K_M.gguf");
-				EnsureModelExists(L"https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/main/Qwen3VL-4B-Instruct-Q4_K_M.gguf?download=true", model_path);
-			}
-			else if (text_model == TEXT_MODEL::QWEN_3_8)
-			{
-				_snwprintf(model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen3.8-27B-Q4_K_M.gguf");
-				EnsureModelExists(L"https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-Q4_K_M.gguf?download=true", model_path);
+				_snwprintf(model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen3.8-27B-abliterated.Q4_K_M.gguf");
+				EnsureModelExists(L"https://huggingface.co/prithivMLmods/Qwen3.8-27B-abliterated-GGUF/resolve/main/Qwen3.8-27B-abliterated.Q4_K_M.gguf?download=true", model_path);
 			}
 			else if (text_model == TEXT_MODEL::GEMMA_4)
 			{
-				_snwprintf(model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/gemma-4-E4B-it-Q4_K_M.gguf");
-				EnsureModelExists(L"https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf?download=true", model_path);
+				_snwprintf(model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Huihui-gemma-4-12B-it-abliterated.i1-IQ3_XXS.gguf");
+				EnsureModelExists(L"https://huggingface.co/mradermacher/Huihui-gemma-4-12B-it-abliterated-i1-GGUF/resolve/main/Huihui-gemma-4-12B-it-abliterated.i1-IQ3_XXS.gguf?download=true", model_path);
 			}
 
 			WideCharToMultiByte(CP_UTF8, 0, model_path, -1, u8_model_path, MAX_PATH, nullptr, nullptr);
 
 			llama_model_params model_params = llama_model_default_params();
 			model_params.n_gpu_layers = (is_cpu || is_text_encode_cpu) ? 0 : -1;
+			// Keep 12B GPU allocations close to E4B. The smaller vision projector leaves room for more layers.
+			if (text_model == TEXT_MODEL::GEMMA_4 && model_params.n_gpu_layers != 0)
+				model_params.n_gpu_layers = has_image ? 34 : 28;
 			model_params.progress_callback = my_llama_progress_callback;
 			ggml_backend_dev_t llama_devs[2] = { nullptr, nullptr };
 			if (!selected_gpu_device.empty() && !is_cpu && !is_text_encode_cpu)
@@ -2531,6 +2528,11 @@ void generation()
 
 			llama_context_params ctx_params = llama_context_default_params();
 			ctx_params.n_ctx = 8192;
+			if (text_model == TEXT_MODEL::GEMMA_4)
+			{
+				ctx_params.type_k = GGML_TYPE_Q8_0;
+				ctx_params.type_v = GGML_TYPE_Q8_0;
+			}
 
 			set_progress(L"Loading model");
 			llama_model* model = (download_failed || cancel_request.load()) ? nullptr : llama_model_load_from_file(u8_model_path, model_params);
@@ -2629,20 +2631,15 @@ void generation()
 						wchar_t mmproj_path[MAX_PATH] = {};
 						char u8_mmproj_path[MAX_PATH] = {};
 
-						if (text_model == TEXT_MODEL::QWEN_3_VL)
+						if (text_model == TEXT_MODEL::QWEN_3_8)
 						{
-							_snwprintf(mmproj_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf");
-							EnsureModelExists(L"https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf?download=true", mmproj_path);
-						}
-						else if (text_model == TEXT_MODEL::QWEN_3_8)
-						{
-							_snwprintf(mmproj_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/mmproj-Qwen3_8_27B.gguf");
-							EnsureModelExists(L"https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/mmproj-BF16.gguf?download=true", mmproj_path);
+							_snwprintf(mmproj_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen3.8-27B-abliterated.mmproj-bf16.gguf");
+							EnsureModelExists(L"https://huggingface.co/prithivMLmods/Qwen3.8-27B-abliterated-GGUF/resolve/main/Qwen3.8-27B-abliterated.mmproj-bf16.gguf?download=true", mmproj_path);
 						}
 						else if (text_model == TEXT_MODEL::GEMMA_4)
 						{
-							_snwprintf(mmproj_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/mmproj-BF16-gemma-4-E4B.gguf");
-							EnsureModelExists(L"https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/mmproj-BF16.gguf?download=true", mmproj_path);
+							_snwprintf(mmproj_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/mmproj-BF16-gemma-4-12B.gguf");
+							EnsureModelExists(L"https://huggingface.co/unsloth/gemma-4-12B-it-GGUF/resolve/main/mmproj-BF16.gguf?download=true", mmproj_path);
 						}
 						WideCharToMultiByte(CP_UTF8, 0, mmproj_path, -1, u8_mmproj_path, MAX_PATH, nullptr, nullptr);
 
@@ -2709,7 +2706,7 @@ void generation()
 								llama_prompt += std::string(mtmd_default_marker());
 							}
 
-							if (text_model == TEXT_MODEL::QWEN_3_VL || text_model == TEXT_MODEL::QWEN_3_8)
+							if (text_model == TEXT_MODEL::QWEN_3_8)
 							{
 								llama_prompt += "<|im_start|>user\n";
 								if (prompt.empty())
@@ -2726,13 +2723,13 @@ void generation()
 							}
 							else if (text_model == TEXT_MODEL::GEMMA_4)
 							{
-								llama_prompt += "<|turn>user\n";
+								llama_prompt.insert(0, "<|turn>user\n");
 								if (prompt.empty())
 									llama_prompt += "Describe the image in detail";
 								else
 									llama_prompt += prompt;
 								llama_prompt += "<turn|>\n";
-								llama_prompt += "<|turn>model\n";
+								llama_prompt += "<|turn>model\n<|channel>thought\n<channel|>";
 							}
 
 							mtmd_input_text input_text = {};
@@ -2768,7 +2765,7 @@ void generation()
 					{
 						// Text -> text generation
 						std::string llama_prompt;
-						if (text_model == TEXT_MODEL::QWEN_3_VL || text_model == TEXT_MODEL::QWEN_3_8)
+						if (text_model == TEXT_MODEL::QWEN_3_8)
 						{
 							llama_prompt += "<|im_start|>user\n";
 							llama_prompt += prompt.c_str();
@@ -2781,7 +2778,7 @@ void generation()
 							llama_prompt += "<|turn>user\n";
 							llama_prompt += prompt;
 							llama_prompt += "<turn|>\n";
-							llama_prompt += "<|turn>model\n";
+							llama_prompt += "<|turn>model\n<|channel>thought\n<channel|>";
 						}
 
 						const llama_vocab* vocab = llama_model_get_vocab(model);
@@ -3916,7 +3913,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 			if (read_dword(L"EditModel", val) &&
 				(val == (DWORD)EDIT_MODEL::FLUX2_KLEIN_9B || val == (DWORD)EDIT_MODEL::QWEN_IMAGE_2_1))
 				edit_model = (EDIT_MODEL)val;
-			if (read_dword(L"TextModel", val) && val <= (DWORD)TEXT_MODEL::GEMMA_4)
+			if (read_dword(L"TextModel", val) && val >= (DWORD)TEXT_MODEL::QWEN_3_8 && val <= (DWORD)TEXT_MODEL::GEMMA_4)
 				text_model = (TEXT_MODEL)val;
 			if (read_dword(L"VideoModel", val) && val <= (DWORD)VIDEO_MODEL::MINIMAX_H3_SMALL)
 				video_model = (VIDEO_MODEL)val;
@@ -4804,7 +4801,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hEditModelMenu, L"Image edit model...");
 
 				HMENU hTextModelMenu = CreatePopupMenu();
-				AppendMenu(hTextModelMenu, MF_STRING | (text_model == TEXT_MODEL::QWEN_3_VL ? MF_CHECKED : 0), 1300, L"Qwen 3 VL");
 				AppendMenu(hTextModelMenu, MF_STRING | (text_model == TEXT_MODEL::QWEN_3_8 ? MF_CHECKED : 0), 1301, L"Qwen 3.8");
 				AppendMenu(hTextModelMenu, MF_STRING | (text_model == TEXT_MODEL::GEMMA_4 ? MF_CHECKED : 0), 1310, L"Gemma 4");
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hTextModelMenu, L"Text generation model...");
@@ -4926,9 +4922,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				}
 				else if (selection == 1240) {
 					image_model = IMAGE_MODEL::ERNIE_IMAGE;
-				}
-				else if (selection == 1300) {
-					text_model = TEXT_MODEL::QWEN_3_VL;
 				}
 				else if (selection == 1301) {
 					text_model = TEXT_MODEL::QWEN_3_8;
