@@ -195,8 +195,7 @@ enum class MODE
 	VIDEO,
 };
 static MODE mode = MODE::IMAGE_GENERATE;
-static int image_preview_interval = 2;
-static int video_preview_interval = 0;
+static int preview_interval = 2;
 static constexpr struct {
 	int interval;
 	const wchar_t* label;
@@ -212,6 +211,7 @@ enum class IMAGE_MODEL
 	FLUX2_KLEIN_9B = 2,
 	QWEN_IMAGE_2_1 = 5,
 	ERNIE_IMAGE = 6,
+	FLUX3_KLEIN = 7,
 };
 static IMAGE_MODEL image_model = IMAGE_MODEL::Z_IMAGE_TURBO;
 
@@ -219,6 +219,7 @@ enum class EDIT_MODEL
 {
 	FLUX2_KLEIN_9B = 0,
 	QWEN_IMAGE_2_1 = 2,
+	FLUX3_KLEIN = 3,
 };
 static EDIT_MODEL edit_model = EDIT_MODEL::FLUX2_KLEIN_9B;
 
@@ -226,6 +227,7 @@ enum class TEXT_MODEL
 {
 	QWEN_3_8 = 1, // Keep saved TextModel IDs stable.
 	GEMMA_4 = 2,
+	QWEN_3_VL = 3,
 };
 static TEXT_MODEL text_model = TEXT_MODEL::QWEN_3_8;
 
@@ -2083,6 +2085,22 @@ bool append_source(Movie& movie, const std::wstring& file, const std::wstring& o
 }
 } // namespace video_output
 
+static bool set_vulkan_environment(const char* key, const char* value)
+{
+	// The /MT executable and the Vulkan DLLs have separate CRT environment caches.
+	HMODULE crt = GetModuleHandleW(L"ucrtbase.dll");
+	auto putenvShared = crt ? (decltype(&_putenv_s))GetProcAddress(crt, "_putenv_s") : nullptr;
+	if (putenvShared && putenvShared(key, value ? value : "") == 0) return true;
+	return SetEnvironmentVariableA(key, value) != 0;
+}
+
+static void configure_vulkan_submissions()
+{
+	// Give Windows more frequent scheduling opportunities on long GGML graphs.
+	constexpr char key[] = "GGML_VK_MAX_NODES_PER_SUBMIT";
+	if (!GetEnvironmentVariableA(key, nullptr, 0)) set_vulkan_environment(key, "8");
+}
+
 void generation()
 {
 	static std::mutex cancelMutex;
@@ -2113,7 +2131,7 @@ void generation()
 	is_generating.store(true);
 	clear_video_player();
 	std::thread worker([source, fps = video_fps, seconds = video_seconds,
-		preview_interval = mode == MODE::VIDEO ? video_preview_interval : image_preview_interval,
+		preview_interval = preview_interval,
 		canvasWidth = w2, canvasHeight = h2, video_model = requestModel, useCanvasImage, mode = mode] {
 		// Restore the stopped source on cancellation or failure, including early exits.
 		struct Completion {
@@ -2140,9 +2158,9 @@ void generation()
 			int utf8len = WideCharToMultiByte(CP_UTF8, 0, buffer.c_str(), -1, nullptr, 0, nullptr, nullptr);
 			prompt.resize(utf8len, '\0');
 			WideCharToMultiByte(CP_UTF8, 0, buffer.c_str(), -1, prompt.data(), (int)prompt.length(), nullptr, nullptr);
+			if (!prompt.empty() && prompt.back() == '\0') prompt.pop_back();
 		}
 
-		const bool has_image = rgba != nullptr || !reference_images.empty();
 		const bool useRef2VA = !source.empty() || !reference_images.empty();
 
 		wchar_t models_path[MAX_PATH] = {};
@@ -2159,11 +2177,19 @@ void generation()
 			seedfile.close();
 		}
 
-		const IMAGE_MODEL active_image_model = mode == MODE::IMAGE_EDIT
-			? (edit_model == EDIT_MODEL::QWEN_IMAGE_2_1 ? IMAGE_MODEL::QWEN_IMAGE_2_1 : IMAGE_MODEL::FLUX2_KLEIN_9B)
-			: image_model;
+		IMAGE_MODEL active_image_model = image_model;
+		if (mode == MODE::IMAGE_EDIT)
+		{
+			switch (edit_model)
+			{
+			case EDIT_MODEL::FLUX2_KLEIN_9B: active_image_model = IMAGE_MODEL::FLUX2_KLEIN_9B; break;
+			case EDIT_MODEL::FLUX3_KLEIN: active_image_model = IMAGE_MODEL::FLUX3_KLEIN; break;
+			case EDIT_MODEL::QWEN_IMAGE_2_1: active_image_model = IMAGE_MODEL::QWEN_IMAGE_2_1; break;
+			}
+		}
 		const bool use_omni = mode != MODE::VIDEO && active_image_model == IMAGE_MODEL::QWEN_IMAGE_2_1;
-		std::string negative_prompt = use_omni ? "" : "ugly, deformed, bad anatomy, extra limbs, poorly drawn hands, missing fingers, blurry, low quality, worst quality, text, watermark, signature, jpeg artifacts";
+		const bool use_flux3 = (mode == MODE::IMAGE_GENERATE || mode == MODE::IMAGE_EDIT) && active_image_model == IMAGE_MODEL::FLUX3_KLEIN;
+		std::string negative_prompt = (use_omni || use_flux3) ? "" : "ugly, deformed, bad anatomy, extra limbs, poorly drawn hands, missing fingers, blurry, low quality, worst quality, text, watermark, signature, jpeg artifacts";
 		wchar_t negative_prompt_path[MAX_PATH] = {};
 		_snwprintf(negative_prompt_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/negative_prompt.txt");
 		std::ifstream negative_prompt_file(negative_prompt_path, std::ios::binary);
@@ -2370,9 +2396,47 @@ void generation()
 			return ref;
 		};
 
+		// Ask and MiniMax H3 small share the vision projector. FLUX.3 also uses the text encoder.
+		auto ensure_qwen_vl = [&](wchar_t* path) {
+			_snwprintf(path, MAX_PATH, L"%s/models/Huihui-Qwen3-VL-4B-Instruct-abliterated-Q4_K_M.gguf", originalWorkingDir);
+			EnsureModelExists(L"https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/Huihui-Qwen3-VL-4B-Instruct-abliterated-Q4_K_M.gguf?download=true", path, 2497282240ULL);
+		};
+		auto ensure_qwen_vision = [&](wchar_t* path) {
+			_snwprintf(path, MAX_PATH, L"%s/models/mmproj-Huihui-Qwen3-VL-4B-abliterated-F16.gguf", originalWorkingDir);
+			EnsureModelExists(L"https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/mmproj-F16.gguf?download=true", path, 836180576ULL);
+		};
+
 		if (mode == MODE::ASK)
 		{
-			// Use llama library for text generation:
+			const bool has_image = rgba != nullptr || !reference_images.empty();
+			const TEXT_MODEL language_model = text_model;
+			// Limit individual Vulkan allocations and submissions during Qwen3-VL inference.
+			// Leave user overrides intact and restore defaults before loading diffusion.
+			const bool qwen_gpu = language_model == TEXT_MODEL::QWEN_3_VL && !is_cpu && !is_text_encode_cpu;
+			struct VulkanSettings {
+				std::vector<const char*> added;
+				void set(const char* key, const char* value) {
+					if (!GetEnvironmentVariableA(key, nullptr, 0) && GetLastError() == ERROR_ENVVAR_NOT_FOUND &&
+						set_vulkan_environment(key, value))
+						added.push_back(key);
+				}
+				~VulkanSettings() {
+					for (auto key : added) set_vulkan_environment(key, nullptr);
+				}
+			} vk_settings;
+			if (qwen_gpu)
+			{
+				vk_settings.set("GGML_VK_DISABLE_ASYNC", "1");
+				vk_settings.set("GGML_VK_SERIALIZE_SUBMISSIONS", "1");
+				vk_settings.set("GGML_VK_FORCE_MAX_ALLOCATION_SIZE", "536870912");
+				vk_settings.set("GGML_VK_FORCE_MAX_BUFFER_SIZE", "536870912");
+			}
+			auto format_prompt = [&](const std::string& images) {
+				const std::string request = has_image && prompt.empty() ? "Describe the image in detail" : prompt;
+				if (language_model == TEXT_MODEL::GEMMA_4)
+					return "<|turn>user\n" + images + request + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
+				return "<|im_start|>user\n" + images + request + "<|im_end|>\n<|im_start|>assistant\n";
+			};
 
 			wchar_t dll_dir[MAX_PATH] = {};
 			_snwprintf(dll_dir, MAX_PATH, L"%s/lib/llama", originalWorkingDir);
@@ -2422,8 +2486,6 @@ void generation()
 			LINK_DLL_FUNCTION(llama_free, llama);
 			LINK_DLL_FUNCTION(llama_backend_free, llama);
 			LINK_DLL_FUNCTION(llama_log_set, llama);
-			LINK_DLL_FUNCTION(llama_batch_init, llama);
-			LINK_DLL_FUNCTION(llama_batch_free, llama);
 			LINK_DLL_FUNCTION(llama_get_logits_ith, llama);
 			LINK_DLL_FUNCTION(llama_tokenize, llama);
 			LINK_DLL_FUNCTION(llama_model_chat_template, llama);
@@ -2449,7 +2511,7 @@ void generation()
 			};
 			static auto my_llama_progress_callback = [](float in_progress, void* user_data) {
 				set_progress(L"Loading model", int(in_progress * 100));
-				return true;
+				return !cancel_request.load();
 			};
 			static auto post_description = [](std::string result_text) {
 				// text can contain leading spaces and other stuff for some reason:
@@ -2491,12 +2553,14 @@ void generation()
 			wchar_t model_path[MAX_PATH] = {};
 			char u8_model_path[MAX_PATH] = {};
 
-			if (text_model == TEXT_MODEL::QWEN_3_8)
+			if (language_model == TEXT_MODEL::QWEN_3_VL)
+				ensure_qwen_vl(model_path);
+			else if (language_model == TEXT_MODEL::QWEN_3_8)
 			{
 				_snwprintf(model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen3.8-27B-abliterated.Q4_K_M.gguf");
 				EnsureModelExists(L"https://huggingface.co/prithivMLmods/Qwen3.8-27B-abliterated-GGUF/resolve/main/Qwen3.8-27B-abliterated.Q4_K_M.gguf?download=true", model_path);
 			}
-			else if (text_model == TEXT_MODEL::GEMMA_4)
+			else if (language_model == TEXT_MODEL::GEMMA_4)
 			{
 				_snwprintf(model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Huihui-gemma-4-12B-it-abliterated.i1-IQ3_XXS.gguf");
 				EnsureModelExists(L"https://huggingface.co/mradermacher/Huihui-gemma-4-12B-it-abliterated-i1-GGUF/resolve/main/Huihui-gemma-4-12B-it-abliterated.i1-IQ3_XXS.gguf?download=true", model_path);
@@ -2507,7 +2571,7 @@ void generation()
 			llama_model_params model_params = llama_model_default_params();
 			model_params.n_gpu_layers = (is_cpu || is_text_encode_cpu) ? 0 : -1;
 			// Keep 12B GPU allocations close to E4B. The smaller vision projector leaves room for more layers.
-			if (text_model == TEXT_MODEL::GEMMA_4 && model_params.n_gpu_layers != 0)
+			if (language_model == TEXT_MODEL::GEMMA_4 && model_params.n_gpu_layers != 0)
 				model_params.n_gpu_layers = has_image ? 34 : 28;
 			model_params.progress_callback = my_llama_progress_callback;
 			ggml_backend_dev_t llama_devs[2] = { nullptr, nullptr };
@@ -2528,19 +2592,19 @@ void generation()
 
 			llama_context_params ctx_params = llama_context_default_params();
 			ctx_params.n_ctx = 8192;
-			if (text_model == TEXT_MODEL::GEMMA_4)
+			if (language_model == TEXT_MODEL::GEMMA_4)
 			{
 				ctx_params.type_k = GGML_TYPE_Q8_0;
 				ctx_params.type_v = GGML_TYPE_Q8_0;
 			}
-
+			if (qwen_gpu) ctx_params.n_ubatch = 128;
 			set_progress(L"Loading model");
 			llama_model* model = (download_failed || cancel_request.load()) ? nullptr : llama_model_load_from_file(u8_model_path, model_params);
-			if (model != nullptr && !cancel_request.load())
+			if (model && !cancel_request.load())
 			{
 				set_progress(L"Processing prompt");
 				llama_context* ctx = llama_init_from_model(model, ctx_params);
-				if (ctx != nullptr && !cancel_request.load())
+				if (ctx && !cancel_request.load())
 				{
 					auto generate_completion = [&](llama_pos n_past, int n_decode_max)
 					{
@@ -2631,12 +2695,14 @@ void generation()
 						wchar_t mmproj_path[MAX_PATH] = {};
 						char u8_mmproj_path[MAX_PATH] = {};
 
-						if (text_model == TEXT_MODEL::QWEN_3_8)
+						if (language_model == TEXT_MODEL::QWEN_3_VL)
+							ensure_qwen_vision(mmproj_path);
+						else if (language_model == TEXT_MODEL::QWEN_3_8)
 						{
 							_snwprintf(mmproj_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Qwen3.8-27B-abliterated.mmproj-bf16.gguf");
 							EnsureModelExists(L"https://huggingface.co/prithivMLmods/Qwen3.8-27B-abliterated-GGUF/resolve/main/Qwen3.8-27B-abliterated.mmproj-bf16.gguf?download=true", mmproj_path);
 						}
-						else if (text_model == TEXT_MODEL::GEMMA_4)
+						else if (language_model == TEXT_MODEL::GEMMA_4)
 						{
 							_snwprintf(mmproj_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/mmproj-BF16-gemma-4-12B.gguf");
 							EnsureModelExists(L"https://huggingface.co/unsloth/gemma-4-12B-it-GGUF/resolve/main/mmproj-BF16.gguf?download=true", mmproj_path);
@@ -2646,6 +2712,9 @@ void generation()
 						HMODULE mtmd = LoadLibrary(L"mtmd.dll");
 						if (mtmd == nullptr)
 						{
+							llama_free(ctx);
+							llama_model_free(model);
+							llama_backend_free();
 							FreeLibrary(llama);
 							FreeLibrary(ggml);
 							MessageBox(window, L"mtmd.dll couldn't be loaded!", L"Error!", 0);
@@ -2659,6 +2728,7 @@ void generation()
 						LINK_DLL_FUNCTION(mtmd_input_chunks_init, mtmd);
 						LINK_DLL_FUNCTION(mtmd_tokenize, mtmd);
 						LINK_DLL_FUNCTION(mtmd_helper_eval_chunks, mtmd);
+						LINK_DLL_FUNCTION(mtmd_helper_get_n_tokens, mtmd);
 						LINK_DLL_FUNCTION(mtmd_input_chunks_free, mtmd);
 						LINK_DLL_FUNCTION(mtmd_bitmap_free, mtmd);
 						LINK_DLL_FUNCTION(mtmd_free, mtmd);
@@ -2668,10 +2738,10 @@ void generation()
 
 						mtmd_context_params mtmd_params = mtmd_context_params_default();
 						mtmd_params.n_threads = 4;
-						mtmd_params.use_gpu = is_cpu ? false : true;
+						mtmd_params.use_gpu = !is_cpu && !is_text_encode_cpu;
 						mtmd_params.progress_callback = [](float fraction, void*) {
 							set_progress(L"Loading vision model", int(fraction * 100));
-							return true;
+							return !cancel_request.load();
 						};
 						mtmd_params.image_min_tokens = -1;
 
@@ -2700,37 +2770,10 @@ void generation()
 								}
 							}
 
-							std::string llama_prompt;
-							for (auto& x : bitmaps)
-							{
-								llama_prompt += std::string(mtmd_default_marker());
-							}
-
-							if (text_model == TEXT_MODEL::QWEN_3_8)
-							{
-								llama_prompt += "<|im_start|>user\n";
-								if (prompt.empty())
-								{
-									llama_prompt += "Describe the image in detail";
-								}
-								else
-								{
-									llama_prompt += prompt.c_str();
-								}
-								llama_prompt += "\n";
-								llama_prompt += "<|im_end|>\n";
-								llama_prompt += "<|im_start|>assistant\n";
-							}
-							else if (text_model == TEXT_MODEL::GEMMA_4)
-							{
-								llama_prompt.insert(0, "<|turn>user\n");
-								if (prompt.empty())
-									llama_prompt += "Describe the image in detail";
-								else
-									llama_prompt += prompt;
-								llama_prompt += "<turn|>\n";
-								llama_prompt += "<|turn>model\n<|channel>thought\n<channel|>";
-							}
+							std::string images;
+							for (size_t i = 0; i < bitmaps.size(); ++i)
+								images += mtmd_default_marker();
+							const std::string llama_prompt = format_prompt(images);
 
 							mtmd_input_text input_text = {};
 							input_text.text = llama_prompt.c_str();
@@ -2743,7 +2786,9 @@ void generation()
 							if (mtmd_tokenize(ctx_mtmd, chunks, &input_text, bitmaps.data(), bitmaps.size()) == 0)
 							{
 								llama_pos n_past = 0;
-								if (mtmd_helper_eval_chunks(ctx_mtmd, ctx, chunks, n_past, 0, 512, true, &n_past) == 0)
+								if (mtmd_helper_get_n_tokens(chunks) >= ctx_params.n_ctx)
+									progress_errors += "The prompt and images exceed the text model context window.\n";
+								else if (mtmd_helper_eval_chunks(ctx_mtmd, ctx, chunks, n_past, 0, 512, true, &n_past) == 0)
 								{
 									generate_completion(n_past, 1024);
 								}
@@ -2764,55 +2809,36 @@ void generation()
 					else
 					{
 						// Text -> text generation
-						std::string llama_prompt;
-						if (text_model == TEXT_MODEL::QWEN_3_8)
-						{
-							llama_prompt += "<|im_start|>user\n";
-							llama_prompt += prompt.c_str();
-							llama_prompt += "\n";
-							llama_prompt += "<|im_end|>\n";
-							llama_prompt += "<|im_start|>assistant\n";
-						}
-						else if (text_model == TEXT_MODEL::GEMMA_4)
-						{
-							llama_prompt += "<|turn>user\n";
-							llama_prompt += prompt;
-							llama_prompt += "<turn|>\n";
-							llama_prompt += "<|turn>model\n<|channel>thought\n<channel|>";
-						}
+						const std::string llama_prompt = format_prompt({});
 
 						const llama_vocab* vocab = llama_model_get_vocab(model);
 
 						int n_prompt_tokens = -llama_tokenize(vocab, llama_prompt.c_str(), (int32_t)llama_prompt.length(), NULL, 0, true, true);
-						std::vector<llama_token> prompt_tokens(n_prompt_tokens);
-						if (llama_tokenize(vocab, llama_prompt.c_str(), (int32_t)llama_prompt.length(), prompt_tokens.data(), (int)prompt_tokens.size(), true, true) >= 0)
+						if (n_prompt_tokens > 0 && n_prompt_tokens < (int)ctx_params.n_ctx)
 						{
-							llama_batch batch = llama_batch_init(ctx_params.n_batch, 0, 1);
-							for (size_t i = 0; i < prompt_tokens.size(); i++)
+							std::vector<llama_token> prompt_tokens(n_prompt_tokens);
+							if (llama_tokenize(vocab, llama_prompt.c_str(), (int32_t)llama_prompt.size(), prompt_tokens.data(), n_prompt_tokens, true, true) == n_prompt_tokens)
 							{
-								batch.token[i] = prompt_tokens[i];
-								batch.pos[i] = (llama_pos)i;
-								batch.n_seq_id[i] = 1;
-								batch.seq_id[i][0] = 0;
-								batch.logits[i] = (i == prompt_tokens.size() - 1);
+								int past = 0;
+								while (past < n_prompt_tokens && !cancel_request.load())
+								{
+									const int count = (std::min)(n_prompt_tokens - past, (int)ctx_params.n_batch);
+									llama_batch batch = llama_batch_get_one(prompt_tokens.data() + past, count);
+									if (llama_decode(ctx, batch) != 0) break;
+									past += count;
+								}
+								if (past == n_prompt_tokens) generate_completion(past, 1024);
 							}
-							batch.n_tokens = (int32_t)prompt_tokens.size();
-
-							if (llama_decode(ctx, batch) == 0)
-							{
-								generate_completion((llama_pos)prompt_tokens.size(), 1024);
-							}
-
-							llama_batch_free(batch);
 						}
+						else progress_errors += "Prompt exceeds the text model context window.\n";
 					}
 				}
-				llama_free(ctx);
+				if (ctx) llama_free(ctx);
 			}
 			final_errors = progress_errors;
 			thinking_text.clear();
 
-			llama_model_free(model);
+			if (model) llama_model_free(model);
 			llama_backend_free();
 
 			while (true)
@@ -2909,6 +2935,8 @@ void generation()
 					return;
 				if (level == SD_LOG_ERROR)
 				{
+					static std::mutex error_mutex;
+					std::lock_guard lock(error_mutex);
 					progress_errors += text;
 					append_error_log(text);
 					if (window) InvalidateRect(window, NULL, FALSE);
@@ -2970,7 +2998,8 @@ void generation()
 				}
 			};
 
-			sd_set_log_callback(sd_log, nullptr, true);
+			// An output thread keeps the diffusion DLL and its incompatible ggml.dll loaded between requests.
+			sd_set_log_callback(sd_log, nullptr, false);
 
 			wchar_t vae_path[MAX_PATH] = {};
 			wchar_t audio_vae_path[MAX_PATH] = {};
@@ -3038,18 +3067,16 @@ void generation()
 					// Minimax H3 small (HyperFlow H3 Flash 14B 8-step distilled + Abliterated Qwen3-VL-4B ClipProj v3.1 + Sol-H3-VAE INT8 for 8GB GPU)
 					_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_sol_vae_int8_convrot.safetensors");
 					_snwprintf(audio_vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_audio_vae_fp32.safetensors");
-					_snwprintf(text_encoder_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Huihui-Qwen3-VL-4B-Instruct-abliterated-Q4_K_M.gguf");
 					_snwprintf(embeddings_connectors_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/mmh3-4b-ClipProj-v3.1-mlp.safetensors");
 
 					EnsureModelExists(L"https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_sol_vae_int8_convrot.safetensors?download=true", vae_path);
 					EnsureModelExists(L"https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors?download=true", audio_vae_path);
-					EnsureModelExists(L"https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/Huihui-Qwen3-VL-4B-Instruct-abliterated-Q4_K_M.gguf?download=true", text_encoder_path);
+					ensure_qwen_vl(text_encoder_path);
 					EnsureModelExists(L"https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3/resolve/main/mmh3-4b-ClipProj-v3.1-mlp.safetensors?download=true", embeddings_connectors_path);
 					if (useCanvasImage || useRef2VA)
 					{
 						// Both I2V (init_image) and Ref2VA (ref_images) feed image frames through the Qwen3-VL vision tower
-						_snwprintf(llm_vision_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/mmproj-Huihui-Qwen3-VL-4B-abliterated-F16.gguf");
-						EnsureModelExists(L"https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/mmproj-F16.gguf?download=true", llm_vision_model_path);
+						ensure_qwen_vision(llm_vision_model_path);
 					}
 					if (!useRef2VA)
 					{
@@ -3073,6 +3100,15 @@ void generation()
 				EnsureModelExists(L"https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors?download=true", vae_path);
 				EnsureModelExists(L"https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf?download=true", text_encoder_path);
 				EnsureModelExists(L"https://huggingface.co/unsloth/FLUX.2-klein-9B-GGUF/resolve/main/flux-2-klein-9b-Q4_K_M.gguf?download=true", diffusion_model_path);
+			}
+			else if (use_flux3)
+			{
+				_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/flux2-vae.safetensors");
+				_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/flux3_image_klein_sd-Q4_K_M.gguf");
+
+				EnsureModelExists(L"https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors?download=true", vae_path, 336213556ULL);
+				ensure_qwen_vl(text_encoder_path);
+				EnsureModelExists(L"https://huggingface.co/akhaliq/flux-3-image-klein-sd-gguf/resolve/main/flux3_image_klein_sd-Q4_K_M.gguf?download=true", diffusion_model_path, 3269858080ULL);
 			}
 			else if (use_omni)
 			{
@@ -3182,7 +3218,7 @@ void generation()
 			//	backend += backend.empty() ? "vae=cpu" : ",vae=cpu";
 			//}
 			const bool backendReady = backend.empty() || sd_opt_set_string(ctx_opt, "backend", backend.c_str()) == SD_STATUS_OK;
-			if (offload_to_cpu)
+			if (offload_to_cpu || use_flux3)
 			{
 				sd_opt_set_string(ctx_opt, "params_backend", "*=cpu"); // --offload-to-cpu param in the command line tool, allows larger models in small vram by offloading model to CPU RAM, but can still use the GPU for generation
 			}
@@ -3487,9 +3523,13 @@ void generation()
 						sd_opt_set_string(img_opt, "sample.scheduler", "flux2");
 						sd_opt_set_int(img_opt, "sample.steps", 4);
 					}
+					else if (use_flux3)
+					{
+						// Use the distilled checkpoint's native flow schedule.
+						sd_opt_set_int(img_opt, "sample.steps", 16);
+					}
 					else if (use_omni)
 					{
-						// Omni Turbo uses Euler and CFG 1.0, shared with the defaults above.
 						sd_opt_set_string(img_opt, "sample.scheduler", "simple");
 						sd_opt_set_int(img_opt, "sample.steps", 8);
 						const sd_lora_t turbo = { false, 1.0f, u8_turbo_path };
@@ -3667,8 +3707,7 @@ void save_settings(HWND hWnd = nullptr)
 		write_dword(L"TextModel", (DWORD)text_model);
 		write_dword(L"VideoModel", (DWORD)video_model);
 		write_dword(L"BatchCount", (DWORD)batch_count);
-		write_dword(L"ImagePreviewInterval", image_preview_interval);
-		write_dword(L"VideoPreviewInterval", video_preview_interval);
+		write_dword(L"PreviewInterval", preview_interval);
 		write_dword(L"VideoFPS", (DWORD)video_fps);
 		write_dword(L"VideoSeconds", (DWORD)video_seconds);
 		wchar_t gpuBuf[128] = {};
@@ -3866,21 +3905,6 @@ bool show_resolution_dialog(HWND parent, int& in_out_w, int& in_out_h)
 		in_out_h = state.h;
 	}
 	return state.ok;
-}
-
-static void configure_vulkan_submissions()
-{
-	// Give Windows more frequent scheduling opportunities on long GGML graphs.
-	// Both Vulkan DLLs read this once at device creation. Respect launch overrides.
-	constexpr char key[] = "GGML_VK_MAX_NODES_PER_SUBMIT";
-	if (GetEnvironmentVariableA(key, nullptr, 0) != 0) return;
-
-	// The /MT executable and the Vulkan DLLs have separate CRT environment caches.
-	// Update the DLLs' shared CRT if already loaded, or seed the process environment.
-	HMODULE crt = GetModuleHandleW(L"ucrtbase.dll");
-	auto putenvShared = crt ? (decltype(&_putenv_s))GetProcAddress(crt, "_putenv_s") : nullptr;
-	if (!putenvShared || putenvShared(key, "8") != 0)
-		SetEnvironmentVariableA(key, "8");
 }
 
 struct GenerationAnimState
@@ -4403,25 +4427,26 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				mode = (MODE)val;
 			if (read_dword(L"ImageModel", val) &&
 				(val == (DWORD)IMAGE_MODEL::Z_IMAGE_TURBO || val == (DWORD)IMAGE_MODEL::FLUX2_KLEIN_9B ||
-				 val == (DWORD)IMAGE_MODEL::QWEN_IMAGE_2_1 || val == (DWORD)IMAGE_MODEL::ERNIE_IMAGE))
+				 val == (DWORD)IMAGE_MODEL::QWEN_IMAGE_2_1 || val == (DWORD)IMAGE_MODEL::ERNIE_IMAGE ||
+				 val == (DWORD)IMAGE_MODEL::FLUX3_KLEIN))
 				image_model = (IMAGE_MODEL)val;
 			if (read_dword(L"EditModel", val) &&
-				(val == (DWORD)EDIT_MODEL::FLUX2_KLEIN_9B || val == (DWORD)EDIT_MODEL::QWEN_IMAGE_2_1))
+				(val == (DWORD)EDIT_MODEL::FLUX2_KLEIN_9B || val == (DWORD)EDIT_MODEL::QWEN_IMAGE_2_1 ||
+				 val == (DWORD)EDIT_MODEL::FLUX3_KLEIN))
 				edit_model = (EDIT_MODEL)val;
-			if (read_dword(L"TextModel", val) && val >= (DWORD)TEXT_MODEL::QWEN_3_8 && val <= (DWORD)TEXT_MODEL::GEMMA_4)
+			if (read_dword(L"TextModel", val) && val >= (DWORD)TEXT_MODEL::QWEN_3_8 && val <= (DWORD)TEXT_MODEL::QWEN_3_VL)
 				text_model = (TEXT_MODEL)val;
 			if (read_dword(L"VideoModel", val) && val <= (DWORD)VIDEO_MODEL::MINIMAX_H3_SMALL)
 				video_model = (VIDEO_MODEL)val;
 			if (read_dword(L"BatchCount", val) && (val == 1 || val == 4 || val == 8 || val == 16))
 				batch_count = (int)val;
-			auto read_preview_interval = [&](const wchar_t* key, int& interval) {
-				DWORD saved;
-				if (read_dword(key, saved))
-					for (const auto& choice : preview_choices)
-						if (saved == (DWORD)choice.interval) interval = choice.interval;
-			};
-			read_preview_interval(L"ImagePreviewInterval", image_preview_interval);
-			read_preview_interval(L"VideoPreviewInterval", video_preview_interval);
+			// On upgrade, keep the preview setting of the last active mode.
+			if (read_dword(L"PreviewInterval", val) ||
+				read_dword(mode == MODE::VIDEO ? L"VideoPreviewInterval" : L"ImagePreviewInterval", val))
+			{
+				for (const auto& choice : preview_choices)
+					if (val == (DWORD)choice.interval) preview_interval = choice.interval;
+			}
 			if (read_dword(L"VideoFPS", val) && val >= 1 && val <= 120)
 				video_fps = (int)val;
 			if (read_dword(L"VideoSeconds", val) && val >= 1 && val <= video_seconds_max)
@@ -5211,7 +5236,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hBatchCountMenu, L"Batch  count...");
 
 				constexpr int preview_base = 1120;
-				int& preview_interval = mode == MODE::VIDEO ? video_preview_interval : image_preview_interval;
 				if (mode != MODE::ASK) {
 					HMENU previews = CreatePopupMenu();
 					for (int i = 0; i < ARRAYSIZE(preview_choices); ++i) {
@@ -5219,23 +5243,25 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 						UINT flags = MF_STRING | (preview_interval == choice.interval ? MF_CHECKED : 0);
 						AppendMenu(previews, flags, preview_base + i, choice.label);
 					}
-					AppendMenu(hMenu, MF_POPUP, (UINT_PTR)previews,
-						mode == MODE::VIDEO ? L"Video generation previews..." : L"Image generation previews...");
+					AppendMenu(hMenu, MF_POPUP, (UINT_PTR)previews, L"Preview...");
 				}
 
 				HMENU hImageModelMenu = CreatePopupMenu();
 				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::Z_IMAGE_TURBO ? MF_CHECKED : 0), 1200, L"Z-Image Turbo");
 				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::FLUX2_KLEIN_9B ? MF_CHECKED : 0), 1210, L"Flux 2 Klein");
+				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::FLUX3_KLEIN ? MF_CHECKED : 0), 1212, L"Flux 3 Klein");
 				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::QWEN_IMAGE_2_1 ? MF_CHECKED : 0), 1230, L"Qwen Image 2.1");
 				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::ERNIE_IMAGE ? MF_CHECKED : 0), 1240, L"Ernie image");
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hImageModelMenu, L"Image generation model...");
 
 				HMENU hEditModelMenu = CreatePopupMenu();
 				AppendMenu(hEditModelMenu, MF_STRING | (edit_model == EDIT_MODEL::FLUX2_KLEIN_9B ? MF_CHECKED : 0), 1500, L"Flux 2 Klein");
+				AppendMenu(hEditModelMenu, MF_STRING | (edit_model == EDIT_MODEL::FLUX3_KLEIN ? MF_CHECKED : 0), 1502, L"Flux 3 Klein");
 				AppendMenu(hEditModelMenu, MF_STRING | (edit_model == EDIT_MODEL::QWEN_IMAGE_2_1 ? MF_CHECKED : 0), 1510, L"Qwen Image 2.1");
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hEditModelMenu, L"Image edit model...");
 
 				HMENU hTextModelMenu = CreatePopupMenu();
+				AppendMenu(hTextModelMenu, MF_STRING | (text_model == TEXT_MODEL::QWEN_3_VL ? MF_CHECKED : 0), 1300, L"Qwen 3 VL");
 				AppendMenu(hTextModelMenu, MF_STRING | (text_model == TEXT_MODEL::QWEN_3_8 ? MF_CHECKED : 0), 1301, L"Qwen 3.8");
 				AppendMenu(hTextModelMenu, MF_STRING | (text_model == TEXT_MODEL::GEMMA_4 ? MF_CHECKED : 0), 1310, L"Gemma 4");
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hTextModelMenu, L"Text generation model...");
@@ -5352,11 +5378,17 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				else if (selection == 1210) {
 					image_model = IMAGE_MODEL::FLUX2_KLEIN_9B;
 				}
+				else if (selection == 1212) {
+					image_model = IMAGE_MODEL::FLUX3_KLEIN;
+				}
 				else if (selection == 1230) {
 					image_model = IMAGE_MODEL::QWEN_IMAGE_2_1;
 				}
 				else if (selection == 1240) {
 					image_model = IMAGE_MODEL::ERNIE_IMAGE;
+				}
+				else if (selection == 1300) {
+					text_model = TEXT_MODEL::QWEN_3_VL;
 				}
 				else if (selection == 1301) {
 					text_model = TEXT_MODEL::QWEN_3_8;
@@ -5378,6 +5410,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				}
 				else if (selection == 1500) {
 					edit_model = EDIT_MODEL::FLUX2_KLEIN_9B;
+				}
+				else if (selection == 1502) {
+					edit_model = EDIT_MODEL::FLUX3_KLEIN;
 				}
 				else if (selection == 1510) {
 					edit_model = EDIT_MODEL::QWEN_IMAGE_2_1;

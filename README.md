@@ -11,12 +11,15 @@ Made in C++ and WinAPI, no external dependencies.
 - Image generation: You simply type a text and the image will be generated.
     - Z-Image Turbo
     - Flux 2 Klein
+    - Flux 3 Klein
     - Qwen Image 2.1
     - ERNIE-Image Turbo
 - Image Editing: Edit the current image with a prompt and other reference images
     - Flux 2 Klein
+    - Flux 3 Klein
     - Qwen Image 2.1
 - Ask: enter a text and the AI will answer, also supports reference images
+    - Qwen 3 VL
     - Qwen 3.8
     - Gemma 4
 - Video: generate a video from text prompt, and/or from the reference images
