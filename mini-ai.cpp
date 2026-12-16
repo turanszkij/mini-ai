@@ -2656,7 +2656,8 @@ void generation()
 				set_progress(L"Loading model", int(in_progress * 100));
 				return !cancel_request.load();
 			};
-			static auto post_description = [](std::string result_text) {
+			std::wstring previous_response;
+			auto post_description = [&](std::string result_text) {
 				// text can contain leading spaces and other stuff for some reason:
 				while (!result_text.empty() &&
 					(
@@ -2683,11 +2684,21 @@ void generation()
 					}
 				}
 				int cnt = MultiByteToWideChar(CP_UTF8, 0, result_text.c_str(), -1, nullptr, 0);
+				if (cnt <= 0) return;
 				std::wstring wstr(cnt, 0);
 				MultiByteToWideChar(CP_UTF8, 0, result_text.c_str(), -1, wstr.data(), cnt);
-				SetWindowText(hEdit, wstr.c_str());
-				SendMessage(hEdit, EM_SETSEL, cnt, cnt);
-				SendMessage(hEdit, EM_SCROLLCARET, 0, 0);
+				wstr.resize(cnt - 1);
+				if (wstr == previous_response) return;
+
+				// A token can split a UTF-8 character, so the last displayed character may change.
+				size_t common = 0;
+				while (common < previous_response.size() && common < wstr.size() &&
+					previous_response[common] == wstr[common])
+					++common;
+				// Synchronous so the UI thread finishes using the string before it moves.
+				SendMessage(window, WM_APP + 5, previous_response.empty() ? (WPARAM)-1 : previous_response.size() - common,
+					(LPARAM)(wstr.c_str() + common));
+				previous_response = std::move(wstr);
 			};
 
 			ggml_backend_load_all_from_path(u8_dll_dir);
@@ -4652,6 +4663,45 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 		case WM_APP + 4: // thread-safe full redraw posted from background worker
 			redraw();
 			break;
+		case WM_APP + 5: // Stream an Ask response without following the caret.
+		{
+			const wchar_t* text = reinterpret_cast<const wchar_t*>(lParam);
+			if (wParam == (WPARAM)-1)
+			{
+				SetWindowText(hEdit, text);
+				return 0;
+			}
+
+			DWORD start = 0, end = 0;
+			SendMessage(hEdit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+			const LRESULT first = SendMessage(hEdit, EM_GETFIRSTVISIBLELINE, 0, 0);
+			const int length = GetWindowTextLength(hEdit);
+			const int replaceFrom = (std::max)(0, length - (int)wParam);
+			const LRESULT lines = SendMessage(hEdit, EM_GETLINECOUNT, 0, 0);
+			// Include the preceding character's line in case the last word wraps.
+			RECT dirty = {};
+			GetClientRect(hEdit, &dirty);
+			if (replaceFrom > 0)
+			{
+				const LRESULT pos = SendMessage(hEdit, EM_POSFROMCHAR, replaceFrom - 1, 0);
+				const short y = static_cast<short>(HIWORD(pos));
+				if (pos != -1 && y > 0)
+					dirty.top = y;
+			}
+			SendMessage(hEdit, WM_SETREDRAW, FALSE, 0);
+			SendMessage(hEdit, EM_SETSEL, replaceFrom, length);
+			SendMessage(hEdit, EM_REPLACESEL, FALSE, (LPARAM)text);
+			SendMessage(hEdit, EM_SETSEL, start, end);
+			const LRESULT current = SendMessage(hEdit, EM_GETFIRSTVISIBLELINE, 0, 0);
+			if (first != current)
+				SendMessage(hEdit, EM_LINESCROLL, 0, first - current);
+			SendMessage(hEdit, WM_SETREDRAW, TRUE, 0);
+			if (lines != SendMessage(hEdit, EM_GETLINECOUNT, 0, 0))
+				RedrawWindow(hEdit, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+			else if (dirty.top < dirty.bottom)
+				InvalidateRect(hEdit, &dirty, FALSE);
+			return 0;
+		}
 		case WM_DESTROY:
 			exiting = true;
 			KillTimer(hWnd, IDT_ANIM);
