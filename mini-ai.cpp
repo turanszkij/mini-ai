@@ -100,6 +100,7 @@ static wchar_t promptPath[MAX_PATH] = {}; // the absolute path of prompt.txt
 static int w = 512, h = 512, c = 3; // properties of the current image
 static unsigned char* rgba = nullptr; // byte data of current image
 static unsigned char* rgba2 = nullptr; // byte data of current image's scaled version (aspect-preserved fit)
+static size_t rgba2_cap = 0; // allocated byte capacity of rgba2
 static int w2 = 512, h2 = 512; // size of the image display area (from window client) — also the generation resolution
 static int disp_w = 0, disp_h = 0; // actual size of the scaled display image (aspect preserved, maximized)
 static int batch_count = 1;// number of images to generate
@@ -120,6 +121,7 @@ static std::string progress_errors; // errors while generation is running are co
 static std::string final_errors; // if generation fails then the errors wil be copied here and shown to user
 static CRITICAL_SECTION log_cs;
 static bool log_cs_inited = false;
+static bool tiling_enabled = false;
 
 void append_error_log(const char* text)
 {
@@ -185,7 +187,7 @@ static const int settings_bar_height = 42; // height of the video settings bar (
 static const int video_fps_min = 1, video_fps_max = 120;
 static const int video_seconds_min = 1, video_seconds_max = 60;
 static const int video_fps_presets[] = { 8, 12, 16, 24, 30, 60 };
-static const int video_seconds_presets[] = { 1, 2, 3, 4, 5, 8, 10 };
+static const int video_seconds_presets[] = { 2, 4, 8, 10, 15, 20 };
 
 enum class MODE
 {
@@ -231,14 +233,13 @@ enum class TEXT_MODEL
 };
 static TEXT_MODEL text_model = TEXT_MODEL::QWEN_3_8;
 
+// Values are persisted in the registry. Leave retired model IDs unused.
 enum class VIDEO_MODEL
 {
-	WAN_2_2,
-	LTX_2_3,
-	MINIMAX_H3,
-	MINIMAX_H3_SMALL,
+	LTX_2_5 = 1,
+	MINIMAX_H3 = 2,
 };
-static VIDEO_MODEL video_model = VIDEO_MODEL::WAN_2_2;
+static VIDEO_MODEL video_model = VIDEO_MODEL::MINIMAX_H3;
 
 struct GpuDevice
 {
@@ -248,6 +249,117 @@ struct GpuDevice
 static std::vector<GpuDevice> gpu_devices;
 static bool gpu_devices_enumerated = false;
 static std::string selected_gpu_device; // empty = Auto
+
+static bool is_cuda_device_name(const char* name)
+{
+	return name && _strnicmp(name, "CUDA", 4) == 0;
+}
+
+static FARPROC get_ggml_proc(HMODULE ggml, HMODULE ggml_base, const char* name)
+{
+	FARPROC p = ggml ? GetProcAddress(ggml, name) : nullptr;
+	if (!p && ggml_base) p = GetProcAddress(ggml_base, name);
+	return p;
+}
+
+static ggml_backend_dev_t select_best_ggml_gpu_device(HMODULE ggml, const std::string& preferred_name, std::string* out_name = nullptr)
+{
+	if (out_name) out_name->clear();
+	if (!ggml) return nullptr;
+	HMODULE ggml_base = GetModuleHandleW(L"ggml-base.dll");
+
+	using PFN_ggml_backend_dev_count = decltype(&ggml_backend_dev_count);
+	using PFN_ggml_backend_dev_get = decltype(&ggml_backend_dev_get);
+	using PFN_ggml_backend_dev_by_name = decltype(&ggml_backend_dev_by_name);
+	using PFN_ggml_backend_dev_name = decltype(&ggml_backend_dev_name);
+	using PFN_ggml_backend_dev_type = decltype(&ggml_backend_dev_type);
+	using PFN_ggml_backend_dev_memory = decltype(&ggml_backend_dev_memory);
+
+	auto fn_count = (PFN_ggml_backend_dev_count)get_ggml_proc(ggml, ggml_base, "ggml_backend_dev_count");
+	auto fn_get = (PFN_ggml_backend_dev_get)get_ggml_proc(ggml, ggml_base, "ggml_backend_dev_get");
+	auto fn_by_name = (PFN_ggml_backend_dev_by_name)get_ggml_proc(ggml, ggml_base, "ggml_backend_dev_by_name");
+	auto fn_name = (PFN_ggml_backend_dev_name)get_ggml_proc(ggml, ggml_base, "ggml_backend_dev_name");
+	auto fn_type = (PFN_ggml_backend_dev_type)get_ggml_proc(ggml, ggml_base, "ggml_backend_dev_type");
+	auto fn_memory = (PFN_ggml_backend_dev_memory)get_ggml_proc(ggml, ggml_base, "ggml_backend_dev_memory");
+
+	if (!preferred_name.empty() && fn_by_name)
+	{
+		ggml_backend_dev_t dev = fn_by_name(preferred_name.c_str());
+		if (dev)
+		{
+			if (out_name) *out_name = preferred_name;
+			return dev;
+		}
+	}
+
+	if (!fn_count || !fn_get || !fn_name || !fn_type)
+		return nullptr;
+
+	// Prefer discrete GPUs (excluding iGPUs), choosing the device with the most free VRAM
+	// and preferring CUDA over Vulkan when free memory is comparable (e.g. same GPU).
+	constexpr size_t cuda_free_margin = 256ull * 1024ull * 1024ull;
+	auto pick_for_type = [&](enum ggml_backend_dev_type wanted_type) -> ggml_backend_dev_t {
+		ggml_backend_dev_t best = nullptr;
+		size_t best_free = 0;
+		size_t best_total = 0;
+		bool best_cuda = false;
+
+		const size_t n = fn_count();
+		for (size_t i = 0; i < n; ++i)
+		{
+			ggml_backend_dev_t dev = fn_get(i);
+			if (!dev || fn_type(dev) != wanted_type)
+				continue;
+			const char* name = fn_name(dev);
+			if (!name || !name[0])
+				continue;
+
+			size_t free_mem = 0, total_mem = 0;
+			if (fn_memory)
+				fn_memory(dev, &free_mem, &total_mem);
+			const bool is_cuda = is_cuda_device_name(name);
+
+			bool better = !best;
+			if (!better)
+			{
+				if (is_cuda != best_cuda)
+				{
+					if (is_cuda)
+						better = (free_mem + cuda_free_margin >= best_free);
+					else
+						better = (free_mem > best_free + cuda_free_margin);
+				}
+				else if (free_mem != best_free)
+				{
+					better = free_mem > best_free;
+				}
+				else
+				{
+					better = total_mem > best_total;
+				}
+			}
+
+			if (better)
+			{
+				best = dev;
+				best_free = free_mem;
+				best_total = total_mem;
+				best_cuda = is_cuda;
+			}
+		}
+		return best;
+	};
+
+	ggml_backend_dev_t chosen = pick_for_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+	if (!chosen)
+		chosen = pick_for_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+	if (chosen && out_name)
+	{
+		const char* name = fn_name(chosen);
+		if (name) *out_name = name;
+	}
+	return chosen;
+}
 
 void enumerate_gpu_devices()
 {
@@ -260,74 +372,80 @@ void enumerate_gpu_devices()
 	_snwprintf(dll_dir, MAX_PATH, L"%s/lib/stable-diffusion", originalWorkingDir);
 	SetDllDirectory(dll_dir);
 
-	HMODULE stable_diffusion = LoadLibrary(L"stable-diffusion.dll");
 	HMODULE ggml = LoadLibrary(L"ggml.dll");
-	if (stable_diffusion && ggml)
+	if (ggml)
 	{
-		using PFN_sd_list_devices = decltype(&sd_list_devices);
 		using PFN_ggml_backend_load_all_from_path = decltype(&ggml_backend_load_all_from_path);
 		using PFN_ggml_backend_reg_count = decltype(&ggml_backend_reg_count);
 		using PFN_ggml_backend_reg_get = decltype(&ggml_backend_reg_get);
 		using PFN_ggml_backend_unload = decltype(&ggml_backend_unload);
+		using PFN_ggml_backend_dev_count = decltype(&ggml_backend_dev_count);
+		using PFN_ggml_backend_dev_get = decltype(&ggml_backend_dev_get);
+		using PFN_ggml_backend_dev_name = decltype(&ggml_backend_dev_name);
+		using PFN_ggml_backend_dev_description = decltype(&ggml_backend_dev_description);
+		using PFN_ggml_backend_dev_type = decltype(&ggml_backend_dev_type);
 
-		auto fn_list = (PFN_sd_list_devices)GetProcAddress(stable_diffusion, "sd_list_devices");
-		auto fn_load_all = (PFN_ggml_backend_load_all_from_path)GetProcAddress(ggml, "ggml_backend_load_all_from_path");
-		auto fn_reg_count = (PFN_ggml_backend_reg_count)GetProcAddress(ggml, "ggml_backend_reg_count");
-		auto fn_reg_get = (PFN_ggml_backend_reg_get)GetProcAddress(ggml, "ggml_backend_reg_get");
-		auto fn_unload = (PFN_ggml_backend_unload)GetProcAddress(ggml, "ggml_backend_unload");
+		HMODULE ggml_base = GetModuleHandleW(L"ggml-base.dll");
+		auto fn_load_all = (PFN_ggml_backend_load_all_from_path)get_ggml_proc(ggml, ggml_base, "ggml_backend_load_all_from_path");
+		auto fn_reg_count = (PFN_ggml_backend_reg_count)get_ggml_proc(ggml, ggml_base, "ggml_backend_reg_count");
+		auto fn_reg_get = (PFN_ggml_backend_reg_get)get_ggml_proc(ggml, ggml_base, "ggml_backend_reg_get");
+		auto fn_unload = (PFN_ggml_backend_unload)get_ggml_proc(ggml, ggml_base, "ggml_backend_unload");
+		auto fn_dev_count = (PFN_ggml_backend_dev_count)get_ggml_proc(ggml, ggml_base, "ggml_backend_dev_count");
+		auto fn_dev_get = (PFN_ggml_backend_dev_get)get_ggml_proc(ggml, ggml_base, "ggml_backend_dev_get");
+		auto fn_dev_name = (PFN_ggml_backend_dev_name)get_ggml_proc(ggml, ggml_base, "ggml_backend_dev_name");
+		auto fn_dev_desc = (PFN_ggml_backend_dev_description)get_ggml_proc(ggml, ggml_base, "ggml_backend_dev_description");
+		auto fn_dev_type = (PFN_ggml_backend_dev_type)get_ggml_proc(ggml, ggml_base, "ggml_backend_dev_type");
 
-		if (fn_list && fn_load_all)
+		if (fn_load_all && fn_dev_count && fn_dev_get && fn_dev_name && fn_dev_type)
 		{
 			char u8_dll_dir[MAX_PATH] = {};
 			WideCharToMultiByte(CP_UTF8, 0, dll_dir, -1, u8_dll_dir, MAX_PATH, nullptr, nullptr);
 			fn_load_all(u8_dll_dir);
 
-			size_t needed = fn_list(nullptr, 0);
-			if (needed > 0)
+			const size_t n = fn_dev_count();
+			for (size_t i = 0; i < n; ++i)
 			{
-				std::string buf(needed + 1, '\0');
-				fn_list(buf.data(), buf.size());
-				std::istringstream iss(buf.c_str());
-				std::string line;
-				while (std::getline(iss, line))
-				{
-					while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == '\0' || line.back() == ' '))
-						line.pop_back();
-					if (line.empty()) continue;
-					size_t tab = line.find('\t');
-					std::string name = (tab != std::string::npos) ? line.substr(0, tab) : line;
-					std::string desc = (tab != std::string::npos) ? line.substr(tab + 1) : "";
-					if (name.empty() || _stricmp(name.c_str(), "CPU") == 0)
-						continue;
-					std::string label = desc.empty() ? name : (name + " - " + desc);
-					int cnt = MultiByteToWideChar(CP_UTF8, 0, label.c_str(), -1, nullptr, 0);
-					std::wstring wlabel(cnt > 1 ? cnt - 1 : 0, L'\0');
-					if (cnt > 1)
-						MultiByteToWideChar(CP_UTF8, 0, label.c_str(), -1, wlabel.data(), cnt);
-					gpu_devices.push_back({ name, wlabel });
-				}
+				ggml_backend_dev_t dev = fn_dev_get(i);
+				if (!dev) continue;
+				const auto type = fn_dev_type(dev);
+				if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU)
+					continue;
+				const char* cname = fn_dev_name(dev);
+				if (!cname || !cname[0]) continue;
+				const char* cdesc = fn_dev_desc ? fn_dev_desc(dev) : nullptr;
+				std::string name = cname;
+				std::string desc = cdesc ? cdesc : "";
+				std::string label = desc.empty() ? name : (name + " - " + desc);
+				if (type == GGML_BACKEND_DEVICE_TYPE_IGPU)
+					label += " (iGPU)";
+				int cnt = MultiByteToWideChar(CP_UTF8, 0, label.c_str(), -1, nullptr, 0);
+				std::wstring wlabel(cnt > 1 ? cnt - 1 : 0, L'\0');
+				if (cnt > 1)
+					MultiByteToWideChar(CP_UTF8, 0, label.c_str(), -1, wlabel.data(), cnt);
+				gpu_devices.push_back({ name, wlabel });
 			}
 
 			if (fn_reg_count && fn_reg_get && fn_unload)
 			{
 				while (true)
 				{
-					size_t n = fn_reg_count();
-					if (n == 0) break;
-					ggml_backend_reg_t reg = fn_reg_get(n - 1);
+					size_t rc = fn_reg_count();
+					if (rc == 0) break;
+					ggml_backend_reg_t reg = fn_reg_get(rc - 1);
 					if (reg) fn_unload(reg);
 				}
 			}
 		}
+		FreeLibrary(ggml);
 	}
-	if (stable_diffusion) FreeLibrary(stable_diffusion);
-	if (ggml) FreeLibrary(ggml);
 }
 
 struct ReferenceImage 
 {
 	unsigned char* rgba = nullptr;
 	int w = 0, h = 0;
+	unsigned char* thumb_rgba = nullptr;
+	int thumb_w = 0, thumb_h = 0;
 	RECT render_rect = {};
 	RECT close_rect = {};
 };
@@ -337,6 +455,7 @@ void clear_ref_images()
 	for (auto& img : reference_images)
 	{
 		if (img.rgba) free(img.rgba);
+		if (img.thumb_rgba) free(img.thumb_rgba);
 	}
 	reference_images.clear();
 }
@@ -971,13 +1090,13 @@ void layout_video_settings_bar(int y)
 	place(hLblVideoSeconds, hCmbVideoSeconds, lw_sec);
 }
 
-// Wan TI2V and LTX accept keyframes. Only H3 Ref2VA supports free-standing
+// LTX accepts keyframes. Only H3 Ref2VA supports free-standing
 // image references with no starting frame in the bundled video API.
 static VIDEO_MODEL video_request_model()
 {
 	if (!has_video && !rgba && !reference_images.empty() &&
-		(video_model == VIDEO_MODEL::WAN_2_2 || video_model == VIDEO_MODEL::LTX_2_3))
-		return VIDEO_MODEL::MINIMAX_H3_SMALL;
+		video_model == VIDEO_MODEL::LTX_2_5)
+		return VIDEO_MODEL::MINIMAX_H3;
 	return video_model;
 }
 
@@ -1096,17 +1215,12 @@ void redraw()
 			SetWindowText(hBtnGenerate, L"\u2728 Ask \u2728");
 			break;
 		case MODE::VIDEO:
-			SetWindowText(hBtnGenerate, video_request_model() != video_model ? L"H3 Small" : L"\u2728 Video \u2728");
+			SetWindowText(hBtnGenerate, video_request_model() != video_model ? L"Minimax H3" : L"\u2728 Video \u2728");
 			break;
 		}
 	}
 
 	EnterCriticalSection(&image_cs);
-	if (rgba2)
-	{
-		free(rgba2);
-		rgba2 = nullptr;
-	}
 	disp_w = 0;
 	disp_h = 0;
 	if (w2 > 0 && h2 > 0 && rgba && w > 0 && h > 0)
@@ -1127,7 +1241,36 @@ void redraw()
 			disp_w = (int)((float)h2 * src_aspect + 0.5f);
 			if (disp_w < 1) disp_w = 1;
 		}
-		rgba2 = stbir_resize_uint8_srgb(rgba, w, h, 0, (unsigned char*)malloc((size_t)disp_w * disp_h * 4), disp_w, disp_h, 0, STBIR_RGBA);
+		const size_t needed = (size_t)disp_w * disp_h * 4;
+		if (!rgba2) rgba2_cap = 0;
+		if (needed > rgba2_cap)
+		{
+			unsigned char* grown = (unsigned char*)realloc(rgba2, needed);
+			if (grown)
+			{
+				rgba2 = grown;
+				rgba2_cap = needed;
+			}
+			else
+			{
+				free(rgba2);
+				rgba2 = nullptr;
+				rgba2_cap = 0;
+			}
+		}
+		if (rgba2)
+		{
+			if (disp_w == w && disp_h == h)
+				memcpy(rgba2, rgba, needed);
+			else
+				stbir_resize_uint8_srgb(rgba, w, h, 0, rgba2, disp_w, disp_h, 0, STBIR_RGBA);
+		}
+	}
+	else if (rgba2)
+	{
+		free(rgba2);
+		rgba2 = nullptr;
+		rgba2_cap = 0;
 	}
 	LeaveCriticalSection(&image_cs);
 
@@ -2096,9 +2239,9 @@ static bool set_vulkan_environment(const char* key, const char* value)
 
 static void configure_vulkan_submissions()
 {
-	// Give Windows more frequent scheduling opportunities on long GGML graphs.
+	// Give Windows scheduling opportunities on long GGML graphs without excessive submit overhead.
 	constexpr char key[] = "GGML_VK_MAX_NODES_PER_SUBMIT";
-	if (!GetEnvironmentVariableA(key, nullptr, 0)) set_vulkan_environment(key, "8");
+	if (!GetEnvironmentVariableA(key, nullptr, 0)) set_vulkan_environment(key, "64");
 }
 
 void generation()
@@ -2575,18 +2718,14 @@ void generation()
 				model_params.n_gpu_layers = has_image ? 34 : 28;
 			model_params.progress_callback = my_llama_progress_callback;
 			ggml_backend_dev_t llama_devs[2] = { nullptr, nullptr };
-			if (!selected_gpu_device.empty() && !is_cpu && !is_text_encode_cpu)
+			std::string resolved_llama_gpu;
+			if (!is_cpu && !is_text_encode_cpu)
 			{
-				using PFN_ggml_backend_dev_by_name = decltype(&ggml_backend_dev_by_name);
-				auto fn_dev_by_name = (PFN_ggml_backend_dev_by_name)GetProcAddress(ggml, "ggml_backend_dev_by_name");
-				if (fn_dev_by_name)
+				ggml_backend_dev_t dev = select_best_ggml_gpu_device(ggml, selected_gpu_device, &resolved_llama_gpu);
+				if (dev)
 				{
-					ggml_backend_dev_t dev = fn_dev_by_name(selected_gpu_device.c_str());
-					if (dev)
-					{
-						llama_devs[0] = dev;
-						model_params.devices = llama_devs;
-					}
+					llama_devs[0] = dev;
+					model_params.devices = llama_devs;
 				}
 			}
 
@@ -2597,7 +2736,7 @@ void generation()
 				ctx_params.type_k = GGML_TYPE_Q8_0;
 				ctx_params.type_v = GGML_TYPE_Q8_0;
 			}
-			if (qwen_gpu) ctx_params.n_ubatch = 128;
+			if (qwen_gpu && !is_cuda_device_name(resolved_llama_gpu.c_str())) ctx_params.n_ubatch = 128;
 			set_progress(L"Loading model");
 			llama_model* model = (download_failed || cancel_request.load()) ? nullptr : llama_model_load_from_file(u8_model_path, model_params);
 			if (model && !cancel_request.load())
@@ -3003,68 +3142,30 @@ void generation()
 
 			wchar_t vae_path[MAX_PATH] = {};
 			wchar_t audio_vae_path[MAX_PATH] = {};
-			wchar_t t5xxl_path[MAX_PATH] = {};
 			wchar_t text_encoder_path[MAX_PATH] = {};
 			wchar_t diffusion_model_path[MAX_PATH] = {};
 			char u8_turbo_path[MAX_PATH] = {};
 			wchar_t llm_vision_model_path[MAX_PATH] = {};
-			wchar_t clip_vision_model_path[MAX_PATH] = {};
 			wchar_t embeddings_connectors_path[MAX_PATH] = {};
 
 			if (mode == MODE::VIDEO)
 			{
-				if (video_model == VIDEO_MODEL::WAN_2_2)
+				if (video_model == VIDEO_MODEL::LTX_2_5)
 				{
-					// Wan 2.2
-					_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/wan2.2_vae.safetensors");
-					_snwprintf(t5xxl_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/umt5-xxl-encoder-Q3_K_M.gguf");
-					_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Wan2.2-TI2V-5B-Q3_K_M.gguf");
-					_snwprintf(clip_vision_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/clip_vision_h.safetensors");
+					// LTX 2.5 (22B distilled 8-step + LTX Gemma 4 12B with integrated projection + conv video VAE)
+					_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/ltx-2.5-video-vae-conv-bf16.safetensors");
+					_snwprintf(audio_vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/ltx-2.5-audio-vae-bf16.safetensors");
+					_snwprintf(text_encoder_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/LTX-2.5-gemma4-12b-text-encoder-Q4_K_M.gguf");
+					_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/ltx-2.5-22b-distilled-Q3_K_M.gguf");
 
-					EnsureModelExists(L"https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/resolve/main/split_files/vae/wan2.2_vae.safetensors?download=true", vae_path);
-					EnsureModelExists(L"https://huggingface.co/city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q3_K_M.gguf?download=true", t5xxl_path);
-					EnsureModelExists(L"https://huggingface.co/QuantStack/Wan2.2-TI2V-5B-GGUF/resolve/main/Wan2.2-TI2V-5B-Q3_K_M.gguf?download=true", diffusion_model_path);
-					EnsureModelExists(L"https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/clip_vision/clip_vision_h.safetensors?download=true", clip_vision_model_path);
-				}
-				else if (video_model == VIDEO_MODEL::LTX_2_3)
-				{
-					// LTX 2.3
-					_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/ltx-2.3-22b-distilled_video_vae.safetensors");
-					_snwprintf(audio_vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/ltx-2.3-22b-distilled_audio_vae.safetensors");
-					_snwprintf(text_encoder_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/gemma-3-12b-it-qat-UD-Q4_K_XL.gguf");
-					_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/ltx-2.3-22b-distilled-1.1-Q3_K_M.gguf");
-					_snwprintf(embeddings_connectors_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/ltx-2.3-22b-distilled_embeddings_connectors.safetensors");
-
-					EnsureModelExists(L"https://huggingface.co/unsloth/LTX-2.3-GGUF/resolve/main/vae/ltx-2.3-22b-distilled_video_vae.safetensors?download=true", vae_path);
-					EnsureModelExists(L"https://huggingface.co/unsloth/LTX-2.3-GGUF/resolve/main/vae/ltx-2.3-22b-distilled_audio_vae.safetensors?download=true", audio_vae_path);
-					EnsureModelExists(L"https://huggingface.co/unsloth/gemma-3-12b-it-qat-GGUF/resolve/main/gemma-3-12b-it-qat-UD-Q4_K_XL.gguf?download=true", text_encoder_path);
-					EnsureModelExists(L"https://huggingface.co/unsloth/LTX-2.3-GGUF/resolve/main/text_encoders/ltx-2.3-22b-distilled_embeddings_connectors.safetensors?download=true", embeddings_connectors_path);
-					EnsureModelExists(L"https://huggingface.co/unsloth/LTX-2.3-GGUF/resolve/main/distilled-1.1/ltx-2.3-22b-distilled-1.1-Q3_K_M.gguf?download=true", diffusion_model_path);
+					EnsureModelExists(L"https://huggingface.co/unsloth/LTX-2.5-GGUF/resolve/main/vae/ltx-2.5-video-vae-conv-bf16.safetensors?download=true", vae_path, 1452269922ULL);
+					EnsureModelExists(L"https://huggingface.co/unsloth/LTX-2.5-GGUF/resolve/main/vae/ltx-2.5-audio-vae-bf16.safetensors?download=true", audio_vae_path, 364866540ULL);
+					EnsureModelExists(L"https://huggingface.co/Rootport/Nz-Gemma4-12B-LTX25/resolve/main/TextEncoder/LTX-2.5-gemma4-12b-text-encoder-Q4_K_M.gguf?download=true", text_encoder_path, 9231374624ULL);
+					EnsureModelExists(L"https://huggingface.co/unsloth/LTX-2.5-GGUF/resolve/main/distilled/ltx-2.5-22b-distilled-Q3_K_M.gguf?download=true", diffusion_model_path, 11298283904ULL);
 				}
 				else if (video_model == VIDEO_MODEL::MINIMAX_H3)
 				{
-					// Minimax H3 (original 33B Q4_K_M + Qwen3-VL-32B Q4_K_M)
-					_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_video_vae_fp16.safetensors");
-					_snwprintf(audio_vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_audio_vae_fp32.safetensors");
-					_snwprintf(text_encoder_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/qwen3vl_32b_minimax_h3-Q4_K_M.gguf");
-
-					EnsureModelExists(L"https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_fp16.safetensors?download=true", vae_path);
-					EnsureModelExists(L"https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors?download=true", audio_vae_path);
-					EnsureModelExists(L"https://huggingface.co/leejet/MiniMax-H3-GGUF/resolve/main/qwen3vl_32b_minimax_h3-Q4_K_M.gguf?download=true", text_encoder_path);
-					if (!useRef2VA)
-					{
-						_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_fl2va_pruned-Q4_K_M.gguf");
-						EnsureModelExists(L"https://huggingface.co/leejet/MiniMax-H3-GGUF/resolve/main/minimax_h3_fl2va_pruned-Q4_K_M.gguf?download=true", diffusion_model_path);
-					}
-					else
-					{
-						_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_ref2va_pruned-Q4_K_M.gguf");
-						EnsureModelExists(L"https://huggingface.co/leejet/MiniMax-H3-GGUF/resolve/main/minimax_h3_ref2va_pruned-Q4_K_M.gguf?download=true", diffusion_model_path);
-					}
-				}
-				else if (video_model == VIDEO_MODEL::MINIMAX_H3_SMALL)
-				{
-					// Minimax H3 small (HyperFlow H3 Flash 14B 8-step distilled + Abliterated Qwen3-VL-4B ClipProj v3.1 + Sol-H3-VAE INT8 for 8GB GPU)
+					// Minimax H3 (HyperFlow H3 Flash 14B 8-step distilled + Abliterated Qwen3-VL-4B ClipProj v3.1 + Sol-H3-VAE INT8 for 8GB GPU)
 					_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_sol_vae_int8_convrot.safetensors");
 					_snwprintf(audio_vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_audio_vae_fp32.safetensors");
 					_snwprintf(embeddings_connectors_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/mmh3-4b-ClipProj-v3.1-mlp.safetensors");
@@ -3157,30 +3258,24 @@ void generation()
 
 			char u8_vae_path[MAX_PATH] = {};
 			char u8_audio_vae_path[MAX_PATH] = {};
-			char u8_t5xxl_path[MAX_PATH] = {};
 			char u8_text_encoder_path[MAX_PATH] = {};
 			char u8_diffusion_model_path[MAX_PATH] = {};
 			char u8_llm_vision_model_path[MAX_PATH] = {};
-			char u8_clip_vision_model_path[MAX_PATH] = {};
 			char u8_embeddings_connectors_path[MAX_PATH] = {};
 
 			WideCharToMultiByte(CP_UTF8, 0, vae_path, -1, u8_vae_path, MAX_PATH, nullptr, nullptr);
 			WideCharToMultiByte(CP_UTF8, 0, audio_vae_path, -1, u8_audio_vae_path, MAX_PATH, nullptr, nullptr);
-			WideCharToMultiByte(CP_UTF8, 0, t5xxl_path, -1, u8_t5xxl_path, MAX_PATH, nullptr, nullptr);
 			WideCharToMultiByte(CP_UTF8, 0, text_encoder_path, -1, u8_text_encoder_path, MAX_PATH, nullptr, nullptr);
 			WideCharToMultiByte(CP_UTF8, 0, diffusion_model_path, -1, u8_diffusion_model_path, MAX_PATH, nullptr, nullptr);
 			WideCharToMultiByte(CP_UTF8, 0, llm_vision_model_path, -1, u8_llm_vision_model_path, MAX_PATH, nullptr, nullptr);
-			WideCharToMultiByte(CP_UTF8, 0, clip_vision_model_path, -1, u8_clip_vision_model_path, MAX_PATH, nullptr, nullptr);
 			WideCharToMultiByte(CP_UTF8, 0, embeddings_connectors_path, -1, u8_embeddings_connectors_path, MAX_PATH, nullptr, nullptr);
 
 			sd_ctx_opt_t* ctx_opt = sd_ctx_opt_create();
 			if (u8_vae_path[0]) sd_opt_set_string(ctx_opt, "vae_path", u8_vae_path);
 			if (u8_audio_vae_path[0]) sd_opt_set_string(ctx_opt, "audio_vae_path", u8_audio_vae_path);
 			if (u8_text_encoder_path[0]) sd_opt_set_string(ctx_opt, "llm_path", u8_text_encoder_path);
-			if (u8_t5xxl_path[0]) sd_opt_set_string(ctx_opt, "t5xxl_path", u8_t5xxl_path);
 			if (u8_diffusion_model_path[0]) sd_opt_set_string(ctx_opt, "diffusion_model_path", u8_diffusion_model_path);
 			if (u8_llm_vision_model_path[0]) sd_opt_set_string(ctx_opt, "llm_vision_path", u8_llm_vision_model_path);
-			if (u8_clip_vision_model_path[0]) sd_opt_set_string(ctx_opt, "clip_vision_path", u8_clip_vision_model_path);
 			if (u8_embeddings_connectors_path[0]) sd_opt_set_string(ctx_opt, "embeddings_connectors_path", u8_embeddings_connectors_path);
 			sd_opt_set_string(ctx_opt, "wtype", "auto");
 			sd_opt_set_int(ctx_opt, "n_threads", -1);
@@ -3192,7 +3287,7 @@ void generation()
 			if (use_omni)
 				sd_opt_set_string(ctx_opt, "lora_apply_mode", "at_runtime");
 
-			const bool is_minimax_video = (mode == MODE::VIDEO && (video_model == VIDEO_MODEL::MINIMAX_H3 || video_model == VIDEO_MODEL::MINIMAX_H3_SMALL));
+			const bool is_minimax_video = (mode == MODE::VIDEO && video_model == VIDEO_MODEL::MINIMAX_H3);
 			if (is_minimax_video)
 			{
 				// Low-VRAM & TDR-safe optimizations for MiniMax H3 (smaller attention dispatches + segmented compute)
@@ -3204,13 +3299,15 @@ void generation()
 			}
 
 			// Backend selection belongs to the context. Keep diffusion on the selected
-			// GPU, but avoid the Vulkan device loss seen encoding multi-frame Sol-H3 references.
-			const bool solVideo = mode == MODE::VIDEO && video_model == VIDEO_MODEL::MINIMAX_H3_SMALL;
+			// GPU (preferring CUDA / highest free VRAM discrete GPU in Auto mode).
+			const bool solVideo = is_minimax_video;
 			const bool cpuOnly = is_cpu;
 			std::string backend;
 			if (cpuOnly) backend = "cpu";
 			else {
-				backend = selected_gpu_device;
+				std::string resolved_gpu;
+				select_best_ggml_gpu_device(ggml, selected_gpu_device, &resolved_gpu);
+				backend = resolved_gpu;
 				if (is_text_encode_cpu) backend = backend.empty() ? "te=cpu" : "all=" + backend + ",te=cpu";
 			}
 			//if (solVideo && !source.empty() && !cpuOnly) {
@@ -3218,7 +3315,7 @@ void generation()
 			//	backend += backend.empty() ? "vae=cpu" : ",vae=cpu";
 			//}
 			const bool backendReady = backend.empty() || sd_opt_set_string(ctx_opt, "backend", backend.c_str()) == SD_STATUS_OK;
-			if (offload_to_cpu || use_flux3)
+			if (offload_to_cpu)
 			{
 				sd_opt_set_string(ctx_opt, "params_backend", "*=cpu"); // --offload-to-cpu param in the command line tool, allows larger models in small vram by offloading model to CPU RAM, but can still use the GPU for generation
 			}
@@ -3252,30 +3349,16 @@ void generation()
 
 					sd_opt_set_float(vid_opt, "strength", 1.0);
 
-					sd_opt_set_bool(vid_opt, "vae_tiling.enabled", true);
+					sd_opt_set_bool(vid_opt, "vae_tiling.enabled", tiling_enabled);
 
-					if (video_model == VIDEO_MODEL::WAN_2_2)
+					if (video_model == VIDEO_MODEL::LTX_2_5)
 					{
-						sd_opt_set_string(vid_opt, "sample.method", "euler");
-						sd_opt_set_int(vid_opt, "sample.steps", 20);
-						sd_opt_set_float(vid_opt, "sample.flow_shift", 5.0);
-						sd_opt_set_float(vid_opt, "sample.guidance.txt_cfg", 5.0);
-					}
-					else if (video_model == VIDEO_MODEL::LTX_2_3)
-					{
-						// Leave scheduler & flow_shift unset so sd.cpp uses LTX-2.3 distilled defaults (ltx2 scheduler)
+						// Leave scheduler & flow_shift unset so sd.cpp uses LTX-2.5 distilled defaults (ltx2 scheduler)
 						sd_opt_set_string(vid_opt, "sample.method", "euler");
 						sd_opt_set_int(vid_opt, "sample.steps", 8);
 						sd_opt_set_float(vid_opt, "sample.guidance.txt_cfg", 1.0);
 					}
 					else if (video_model == VIDEO_MODEL::MINIMAX_H3)
-					{
-						sd_opt_set_string(vid_opt, "sample.method", "euler");
-						sd_opt_set_int(vid_opt, "sample.steps", 25);
-						sd_opt_set_float(vid_opt, "sample.flow_shift", 12.0);
-						sd_opt_set_float(vid_opt, "sample.guidance.txt_cfg", 1.0);
-					}
-					else if (video_model == VIDEO_MODEL::MINIMAX_H3_SMALL)
 					{
 						// HyperFlow H3 Flash 8-step distilled schedule (stronger motion than 6-step; includes video flow shift 12)
 						static const float hyperflow_h3_flash_8_sigmas[] = {
@@ -3341,7 +3424,7 @@ void generation()
 							file = dir / (name.str() + L"-" + std::to_wstring(i) + L".mp4");
 
 						video_output::Movie movie(w2, h2, fps, is_minimax_video && !source.empty());
-						const bool generateAudio = video_model != VIDEO_MODEL::WAN_2_2;
+						const bool generateAudio = true;
 						if (!source.empty()) set_progress(L"Reading source video");
 						if (!source.empty() && !video_output::append_source(movie, source, file.wstring(), generateAudio)) {
 							final_errors = "Could not decode or encode the open video and its soundtrack.";
@@ -3409,10 +3492,18 @@ void generation()
 						sd_opt_set_int(vid_opt, "video_frames", requested);
 						sd_opt_set_int(vid_opt, "fps", modelFps);
 						sd_opt_set_int(vid_opt, "seed", seed);
-						sd_opt_set_bool(vid_opt, "vae_tiling.temporal_tiling", video_model != VIDEO_MODEL::MINIMAX_H3_SMALL || aligned > 124);
-						if (join && solVideo &&
-							(sd_opt_set_int(vid_opt, "vae_tiling.tile_size_w", 192) != SD_STATUS_OK ||
-							 sd_opt_set_int(vid_opt, "vae_tiling.tile_size_h", 192) != SD_STATUS_OK)) return false;
+						//sd_opt_set_bool(vid_opt, "vae_tiling.temporal_tiling", !solVideo || aligned > 124);
+						//if (join && solVideo)
+						//{
+						//	if (sd_opt_set_int(vid_opt, "vae_tiling.tile_size_w", 192) != SD_STATUS_OK ||
+						//		sd_opt_set_int(vid_opt, "vae_tiling.tile_size_h", 192) != SD_STATUS_OK) return false;
+						//}
+						//else
+						//{
+						//	sd_opt_set_int(vid_opt, "vae_tiling.tile_size_w", 512);
+						//	sd_opt_set_int(vid_opt, "vae_tiling.tile_size_h", 512);
+						//	sd_opt_set_float(vid_opt, "vae_tiling.target_overlap", 0.25);
+						//}
 						if (join && is_minimax_video) {
 							std::string continuation = "Continue immediately from the end of the reference video, preserving the motion, camera, voices and ambient sound. ";
 							sd_opt_set_string(vid_opt, "prompt", (continuation + prompt).c_str());
@@ -3505,13 +3596,22 @@ void generation()
 					sd_img_gen_opt_t* img_opt = sd_img_gen_opt_create();
 					sd_status_t img_status = SD_STATUS_OK;
 					// Qwen Image 2.1 requires multiples of 32 even for custom window sizes.
-					sd_opt_set_int(img_opt, "width", use_omni ? (w2 + 31) / 32 * 32 : w2);
-					sd_opt_set_int(img_opt, "height", use_omni ? (h2 + 31) / 32 * 32 : h2);
+					const int img_w = use_omni ? (w2 + 31) / 32 * 32 : w2;
+					const int img_h = use_omni ? (h2 + 31) / 32 * 32 : h2;
+					sd_opt_set_int(img_opt, "width", img_w);
+					sd_opt_set_int(img_opt, "height", img_h);
 					sd_opt_set_int(img_opt, "seed", seed);
 					sd_opt_set_float(img_opt, "strength", 1.0);
 					sd_opt_set_int(img_opt, "batch_count", batch_count);
-					// Avoid tile seams in Qwen Image 2.1 generation and editing.
-					sd_opt_set_bool(img_opt, "vae_tiling.enabled", !use_omni);
+					// Only enable VAE tiling above ~1 MP (and keep off for Qwen Image 2.1 to avoid seams).
+					const bool use_img_tiling = tiling_enabled && !use_omni && ((int64_t)img_w * img_h > 1024LL * 1024LL);
+					sd_opt_set_bool(img_opt, "vae_tiling.enabled", use_img_tiling);
+					//if (use_img_tiling)
+					//{
+					//	sd_opt_set_int(img_opt, "vae_tiling.tile_size_w", 512);
+					//	sd_opt_set_int(img_opt, "vae_tiling.tile_size_h", 512);
+					//	sd_opt_set_float(img_opt, "vae_tiling.target_overlap", 0.25);
+					//}
 					sd_opt_set_string(img_opt, "prompt", prompt.c_str());
 					sd_opt_set_string(img_opt, "negative_prompt", negative_prompt.c_str());
 
@@ -3701,6 +3801,7 @@ void save_settings(HWND hWnd = nullptr)
 		write_dword(L"OffloadToCPU", offload_to_cpu ? 1 : 0);
 		write_dword(L"TextEncodeCPU", is_text_encode_cpu ? 1 : 0);
 		write_dword(L"UseCPU", is_cpu ? 1 : 0);
+		write_dword(L"VaeTiling", tiling_enabled ? 1 : 0);
 		write_dword(L"Mode", (DWORD)mode);
 		write_dword(L"ImageModel", (DWORD)image_model);
 		write_dword(L"EditModel", (DWORD)edit_model);
@@ -4390,10 +4491,35 @@ static void draw_generation_visualizer(unsigned char* bits, int width, int heigh
 	}
 }
 
+static void configure_cuda_dll_path()
+{
+	if (!originalWorkingDir[0]) return;
+	wchar_t cuda_dir[MAX_PATH] = {};
+	_snwprintf(cuda_dir, MAX_PATH, L"%s\\lib\\cuda", originalWorkingDir);
+	DWORD attrs = GetFileAttributesW(cuda_dir);
+	if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+		return;
+	DWORD len = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+	std::wstring new_path = cuda_dir;
+	if (len > 0)
+	{
+		std::wstring old_path(len, L'\0');
+		DWORD got = GetEnvironmentVariableW(L"PATH", old_path.data(), len);
+		old_path.resize(got);
+		if (!old_path.empty())
+		{
+			new_path += L";";
+			new_path += old_path;
+		}
+	}
+	SetEnvironmentVariableW(L"PATH", new_path.c_str());
+}
+
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR lpCmdLine, _In_ int nCmdShow)
 {
 	configure_vulkan_submissions();
 	_wgetcwd(originalWorkingDir, MAX_PATH); // save original working dir at startup
+	configure_cuda_dll_path();
 	InitializeCriticalSection(&image_cs);
 	InitializeCriticalSection(&log_cs);
 	log_cs_inited = true;
@@ -4423,6 +4549,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				is_text_encode_cpu = val != 0;
 			if (read_dword(L"UseCPU", val))
 				is_cpu = val != 0;
+			if (read_dword(L"VaeTiling", val))
+				tiling_enabled = val != 0;
 			if (read_dword(L"Mode", val) && val <= (DWORD)MODE::VIDEO)
 				mode = (MODE)val;
 			if (read_dword(L"ImageModel", val) &&
@@ -4436,8 +4564,13 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				edit_model = (EDIT_MODEL)val;
 			if (read_dword(L"TextModel", val) && val >= (DWORD)TEXT_MODEL::QWEN_3_8 && val <= (DWORD)TEXT_MODEL::QWEN_3_VL)
 				text_model = (TEXT_MODEL)val;
-			if (read_dword(L"VideoModel", val) && val <= (DWORD)VIDEO_MODEL::MINIMAX_H3_SMALL)
-				video_model = (VIDEO_MODEL)val;
+			if (read_dword(L"VideoModel", val))
+			{
+				if (val == (DWORD)VIDEO_MODEL::LTX_2_5)
+					video_model = VIDEO_MODEL::LTX_2_5;
+				else if (val == (DWORD)VIDEO_MODEL::MINIMAX_H3 || val == 3)
+					video_model = VIDEO_MODEL::MINIMAX_H3;
+			}
 			if (read_dword(L"BatchCount", val) && (val == 1 || val == 4 || val == 8 || val == 16))
 				batch_count = (int)val;
 			// On upgrade, keep the preview setting of the last active mode.
@@ -4579,7 +4712,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 			HDC hdc = BeginPaint(hWnd, &ps);
 			const auto progress = current_progress();
 
-			// Single offscreen DIB for everything we paint (image + refs + splitter)
+			// Single cached offscreen DIB + DC for everything we paint (image + refs + splitter)
 			const int ref_h = get_ref_container_height();
 			const int paint_h = h2 + ref_h + splitter_thickness;
 			if (w2 <= 0 || paint_h <= 0)
@@ -4588,16 +4721,54 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				break;
 			}
 
-			BITMAPINFO bmi = {};
-			bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-			bmi.bmiHeader.biWidth = w2;
-			bmi.bmiHeader.biHeight = -paint_h;
-			bmi.bmiHeader.biPlanes = 1;
-			bmi.bmiHeader.biBitCount = 32;
-			bmi.bmiHeader.biCompression = BI_RGB;
-			void* bits = nullptr;
-			HBITMAP hBmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-			if (hBmp && bits)
+			static HDC cached_dc = nullptr;
+			static HBITMAP cached_dib = nullptr;
+			static HBITMAP cached_old_bmp = nullptr;
+			static void* cached_bits = nullptr;
+			static int cached_w = 0, cached_h = 0;
+
+			const bool dib_resized = (!cached_dib || cached_w != w2 || cached_h != paint_h);
+			if (dib_resized)
+			{
+				if (cached_dc && cached_old_bmp)
+				{
+					SelectObject(cached_dc, cached_old_bmp);
+					cached_old_bmp = nullptr;
+				}
+				if (cached_dib)
+				{
+					DeleteObject(cached_dib);
+					cached_dib = nullptr;
+					cached_bits = nullptr;
+				}
+				if (!cached_dc)
+					cached_dc = CreateCompatibleDC(hdc);
+
+				BITMAPINFO bmi = {};
+				bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+				bmi.bmiHeader.biWidth = w2;
+				bmi.bmiHeader.biHeight = -paint_h;
+				bmi.bmiHeader.biPlanes = 1;
+				bmi.bmiHeader.biBitCount = 32;
+				bmi.bmiHeader.biCompression = BI_RGB;
+				cached_dib = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &cached_bits, nullptr, 0);
+				if (cached_dib && cached_dc)
+				{
+					cached_old_bmp = (HBITMAP)SelectObject(cached_dc, cached_dib);
+					cached_w = w2;
+					cached_h = paint_h;
+				}
+				else
+				{
+					cached_w = 0;
+					cached_h = 0;
+				}
+			}
+
+			void* bits = cached_bits;
+			HBITMAP hBmp = cached_dib;
+			const bool need_lower_paint = dib_resized || (ps.rcPaint.bottom > h2);
+			if (hBmp && bits && cached_dc)
 			{
 				// Checkerboard + image/video into the top h2 rows
 				EnterCriticalSection(&image_cs);
@@ -4686,9 +4857,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 					g_gen_anim.active = false;
 				}
 
-				// Select the single DIB into a DC for GDI text / refs / splitter
-				HDC memDC = CreateCompatibleDC(hdc);
-				HBITMAP hOldBmp = (HBITMAP)SelectObject(memDC, hBmp);
+				// Reuse the cached DC for GDI text / refs / splitter
+				HDC memDC = cached_dc;
 				SetBkMode(memDC, TRANSPARENT);
 
 				auto draw_centered_text = [&](const wchar_t* status, int fontSize, COLORREF color, bool singleLine, int offsetY = 0)
@@ -4965,102 +5135,120 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 					draw_icon(btn_play_rect, video_playing ? L"\xE769" : L"\xE768");
 					draw_icon(btn_stop_rect, L"\xE71A");
 				}
-				if (get_ref_container_height() > 0)
+				if (need_lower_paint)
 				{
-					RECT ref_rect = { 0, h2, w2, h2 + ref_h };
-
-					// Subtle diagonal-hatch background (distinct from the main checkerboard)
-					for (int y = h2; y < h2 + ref_h; ++y)
+					if (get_ref_container_height() > 0)
 					{
-						unsigned char* row = (unsigned char*)bits + ((size_t)y * w2) * 4;
-						for (int x = 0; x < w2; ++x)
+						RECT ref_rect = { 0, h2, w2, h2 + ref_h };
+
+						// Subtle diagonal-hatch background (distinct from the main checkerboard)
+						for (int y = h2; y < h2 + ref_h; ++y)
 						{
-							const bool stripe = (((x + y) % 10) == 0);
-							const unsigned char v = stripe ? 32 : 16;
-							row[0] = v;
-							row[1] = v;
-							row[2] = v;
-							row[3] = 255;
-							row += 4;
-						}
-					}
-
-					if (reference_images.empty())
-					{
-						HFONT hRefHintFont = CreateFont(24, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-						HFONT hOldFont = (HFONT)SelectObject(memDC, hRefHintFont);
-						SetTextColor(memDC, RGB(120, 120, 120));
-						DrawText(memDC, L"You can drop additional reference images here", -1, &ref_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-						SelectObject(memDC, hOldFont);
-						DeleteObject(hRefHintFont);
-					}
-					else
-					{
-						int current_x = 8;
-						const int margin = 8;
-						const int target_h = ref_h - (margin * 2);
-
-						for (size_t i = 0; i < reference_images.size(); ++i)
-						{
-							ReferenceImage& reference_image = reference_images[i];
-							int target_w = (int)((float)reference_image.w * ((float)target_h / (float)reference_image.h));
-							if (target_w <= 0) target_w = target_h;
-
-							reference_image.render_rect = { current_x, h2 + margin, current_x + target_w, h2 + margin + target_h };
-							reference_image.close_rect = { reference_image.render_rect.right - 18, reference_image.render_rect.top + 2, reference_image.render_rect.right - 2, reference_image.render_rect.top + 18 };
-
-							unsigned char* scaled_ref = stbir_resize_uint8_srgb(reference_image.rgba, reference_image.w, reference_image.h, 0, (unsigned char*)malloc(target_w * target_h * 4), target_w, target_h, 0, STBIR_RGBA);
-							if (scaled_ref)
+							unsigned char* row = (unsigned char*)bits + ((size_t)y * w2) * 4;
+							for (int x = 0; x < w2; ++x)
 							{
-								struct BitmapInfoEx {
-									BITMAPINFOHEADER hdr = {};
-									DWORD rgbmask[3] = { 0x000000FF, 0x0000FF00, 0x00FF0000 };
-								};
-								BitmapInfoEx bi = {};
-								bi.hdr.biSize = sizeof(BITMAPINFOHEADER);
-								bi.hdr.biPlanes = 1;
-								bi.hdr.biBitCount = 32;
-								bi.hdr.biCompression = BI_BITFIELDS;
-								bi.hdr.biWidth = target_w;
-								bi.hdr.biHeight = -target_h;
-								SetDIBitsToDevice(memDC, current_x, h2 + margin, target_w, target_h, 0, 0, 0, target_h, scaled_ref, (BITMAPINFO*)&bi, DIB_RGB_COLORS);
-								free(scaled_ref);
+								const bool stripe = (((x + y) % 10) == 0);
+								const unsigned char v = stripe ? 32 : 16;
+								row[0] = v;
+								row[1] = v;
+								row[2] = v;
+								row[3] = 255;
+								row += 4;
 							}
+						}
 
-							HPEN hPen = CreatePen(PS_SOLID, 3, RGB(120, 120, 120));
-							HPEN hOldPen = (HPEN)SelectObject(memDC, hPen);
-							HBRUSH hOldBrush = (HBRUSH)SelectObject(memDC, GetStockObject(HOLLOW_BRUSH));
-							Rectangle(memDC, reference_image.render_rect.left, reference_image.render_rect.top, reference_image.render_rect.right, reference_image.render_rect.bottom);
-							SelectObject(memDC, hOldBrush);
-							SelectObject(memDC, hOldPen);
-							DeleteObject(hPen);
+						static HFONT hRefHintFont = CreateFont(24, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+						static HPEN hRefPen = CreatePen(PS_SOLID, 3, RGB(120, 120, 120));
+						static HBRUSH hBadgeBrush = CreateSolidBrush(RGB(180, 40, 40));
+						static HFONT hXFont = CreateFont(14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
 
-							HBRUSH hBadgeBrush = CreateSolidBrush(RGB(180, 40, 40));
-							FillRect(memDC, &reference_image.close_rect, hBadgeBrush);
-							DeleteObject(hBadgeBrush);
+						if (reference_images.empty())
+						{
+							HFONT hOldFont = (HFONT)SelectObject(memDC, hRefHintFont);
+							SetTextColor(memDC, RGB(120, 120, 120));
+							DrawText(memDC, L"You can drop additional reference images here", -1, &ref_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+							SelectObject(memDC, hOldFont);
+						}
+						else
+						{
+							int current_x = 8;
+							const int margin = 8;
+							const int target_h = ref_h - (margin * 2);
 
-							SetTextColor(memDC, RGB(255, 255, 255));
-							HFONT hXFont = CreateFont(14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-							HFONT hOldF = (HFONT)SelectObject(memDC, hXFont);
-							DrawText(memDC, L"\u2715", -1, &reference_image.close_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-							SelectObject(memDC, hOldF);
-							DeleteObject(hXFont);
+							for (size_t i = 0; i < reference_images.size(); ++i)
+							{
+								ReferenceImage& reference_image = reference_images[i];
+								int target_w = (int)((float)reference_image.w * ((float)target_h / (float)reference_image.h));
+								if (target_w <= 0) target_w = target_h;
 
-							current_x += target_w + margin;
+								reference_image.render_rect = { current_x, h2 + margin, current_x + target_w, h2 + margin + target_h };
+								reference_image.close_rect = { reference_image.render_rect.right - 18, reference_image.render_rect.top + 2, reference_image.render_rect.right - 2, reference_image.render_rect.top + 18 };
+
+								if (!reference_image.thumb_rgba || reference_image.thumb_w != target_w || reference_image.thumb_h != target_h)
+								{
+									if (reference_image.thumb_rgba)
+									{
+										free(reference_image.thumb_rgba);
+										reference_image.thumb_rgba = nullptr;
+									}
+									reference_image.thumb_w = 0;
+									reference_image.thumb_h = 0;
+									unsigned char* buf = (unsigned char*)malloc((size_t)target_w * target_h * 4);
+									if (buf)
+									{
+										reference_image.thumb_rgba = stbir_resize_uint8_srgb(reference_image.rgba, reference_image.w, reference_image.h, 0, buf, target_w, target_h, 0, STBIR_RGBA);
+										if (reference_image.thumb_rgba)
+										{
+											reference_image.thumb_w = target_w;
+											reference_image.thumb_h = target_h;
+										}
+										else
+										{
+											free(buf);
+										}
+									}
+								}
+								if (reference_image.thumb_rgba)
+								{
+									struct BitmapInfoEx {
+										BITMAPINFOHEADER hdr = {};
+										DWORD rgbmask[3] = { 0x000000FF, 0x0000FF00, 0x00FF0000 };
+									};
+									BitmapInfoEx bi = {};
+									bi.hdr.biSize = sizeof(BITMAPINFOHEADER);
+									bi.hdr.biPlanes = 1;
+									bi.hdr.biBitCount = 32;
+									bi.hdr.biCompression = BI_BITFIELDS;
+									bi.hdr.biWidth = target_w;
+									bi.hdr.biHeight = -target_h;
+									SetDIBitsToDevice(memDC, current_x, h2 + margin, target_w, target_h, 0, 0, 0, target_h, reference_image.thumb_rgba, (BITMAPINFO*)&bi, DIB_RGB_COLORS);
+								}
+
+								HPEN hOldPen = (HPEN)SelectObject(memDC, hRefPen);
+								HBRUSH hOldBrush = (HBRUSH)SelectObject(memDC, GetStockObject(HOLLOW_BRUSH));
+								Rectangle(memDC, reference_image.render_rect.left, reference_image.render_rect.top, reference_image.render_rect.right, reference_image.render_rect.bottom);
+								SelectObject(memDC, hOldBrush);
+								SelectObject(memDC, hOldPen);
+
+								FillRect(memDC, &reference_image.close_rect, hBadgeBrush);
+
+								SetTextColor(memDC, RGB(255, 255, 255));
+								HFONT hOldF = (HFONT)SelectObject(memDC, hXFont);
+								DrawText(memDC, L"\u2715", -1, &reference_image.close_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+								SelectObject(memDC, hOldF);
+
+								current_x += target_w + margin;
+							}
 						}
 					}
+
+					static HBRUSH hSplitterBrush = CreateSolidBrush(RGB(62, 62, 62));
+					RECT splitter_rect = { 0, h2 + ref_h, w2, h2 + ref_h + splitter_thickness };
+					FillRect(memDC, &splitter_rect, hSplitterBrush);
 				}
 
-				HBRUSH hSplitterBrush = CreateSolidBrush(RGB(62, 62, 62));
-				RECT splitter_rect = { 0, h2 + ref_h, w2, h2 + ref_h + splitter_thickness };
-				FillRect(memDC, &splitter_rect, hSplitterBrush);
-				DeleteObject(hSplitterBrush);
-
-				SelectObject(memDC, hOldBmp);
-				DeleteDC(memDC);
-
-				SetDIBitsToDevice(hdc, 0, 0, w2, paint_h, 0, 0, 0, paint_h, bits, &bmi, DIB_RGB_COLORS);
-				DeleteObject(hBmp);
+				const int blit_h = need_lower_paint ? paint_h : h2;
+				BitBlt(hdc, 0, 0, w2, blit_h, memDC, 0, 0, SRCCOPY);
 			}
 
 			// Video settings bar background (child controls are excluded so they don't flicker)
@@ -5226,7 +5414,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				AppendMenu(hCPUMenu, MF_STRING | (offload_to_cpu ? MF_CHECKED : 0), 1104, L"Offload params to CPU");
 				AppendMenu(hCPUMenu, MF_STRING | (is_text_encode_cpu ? MF_CHECKED : 0), 1105, L"Use CPU for text encode (slow)");
 				AppendMenu(hCPUMenu, MF_STRING | (is_cpu ? MF_CHECKED : 0), 1106, L"Use CPU for everything (very slow)");
-				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hCPUMenu, L"CPU Options...");
+				AppendMenu(hCPUMenu, MF_STRING | (tiling_enabled ? MF_CHECKED : 0), 1108, L"Use VAE tiling");
+				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hCPUMenu, L"Memory Options...");
 
 				HMENU hBatchCountMenu = CreatePopupMenu();
 				AppendMenu(hBatchCountMenu, MF_STRING | (batch_count == 1 ? MF_CHECKED : 0), 1111, L"1");
@@ -5267,10 +5456,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hTextModelMenu, L"Text generation model...");
 
 				HMENU hVideoModelMenu = CreatePopupMenu();
-				AppendMenu(hVideoModelMenu, MF_STRING | (video_model == VIDEO_MODEL::WAN_2_2 ? MF_CHECKED : 0), 1400, L"Wan 2.2");
-				AppendMenu(hVideoModelMenu, MF_STRING | (video_model == VIDEO_MODEL::LTX_2_3 ? MF_CHECKED : 0), 1410, L"LTX 2.3");
 				AppendMenu(hVideoModelMenu, MF_STRING | (video_model == VIDEO_MODEL::MINIMAX_H3 ? MF_CHECKED : 0), 1420, L"Minimax H3");
-				AppendMenu(hVideoModelMenu, MF_STRING | (video_model == VIDEO_MODEL::MINIMAX_H3_SMALL ? MF_CHECKED : 0), 1421, L"Minimax H3 small");
+				AppendMenu(hVideoModelMenu, MF_STRING | (video_model == VIDEO_MODEL::LTX_2_5 ? MF_CHECKED : 0), 1410, L"LTX 2.5");
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hVideoModelMenu, L"Video generation model...");
 
 				AppendMenu(hMenu, MF_SEPARATOR, 0, NULL);
@@ -5346,6 +5533,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				else if (selection == 1106) {
 					is_cpu = !is_cpu;
 				}
+				else if (selection == 1108) {
+					tiling_enabled = !tiling_enabled;
+				}
 				else if (selection == 1107) { // custom resolution
 					int nw = w2, nh = h2;
 					if (show_resolution_dialog(hWnd, nw, nh))
@@ -5396,17 +5586,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				else if (selection == 1310) {
 					text_model = TEXT_MODEL::GEMMA_4;
 				}
-				else if (selection == 1400) {
-					video_model = VIDEO_MODEL::WAN_2_2;
-				}
 				else if (selection == 1410) {
-					video_model = VIDEO_MODEL::LTX_2_3;
+					video_model = VIDEO_MODEL::LTX_2_5;
 				}
 				else if (selection == 1420) {
 					video_model = VIDEO_MODEL::MINIMAX_H3;
-				}
-				else if (selection == 1421) {
-					video_model = VIDEO_MODEL::MINIMAX_H3_SMALL;
 				}
 				else if (selection == 1500) {
 					edit_model = EDIT_MODEL::FLUX2_KLEIN_9B;
@@ -5673,6 +5857,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 					if (PtInRect(&reference_images[i].close_rect, POINT{ mouse_x, mouse_y }))
 					{
 						if (reference_images[i].rgba) free(reference_images[i].rgba);
+						if (reference_images[i].thumb_rgba) free(reference_images[i].thumb_rgba);
 						reference_images.erase(reference_images.begin() + i);
 						redraw();
 						break;

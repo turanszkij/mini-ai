@@ -375,3 +375,7 @@ models/
 *.slnx
 *.vcxproj
 *.filters
+
+# Optional CUDA backend/runtime DLLs (exceed GitHub 100 MB file limit)
+lib/cuda/
+lib/*/ggml-cuda.dll

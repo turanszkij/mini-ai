@@ -22,10 +22,10 @@ Made in C++ and WinAPI, no external dependencies.
     - Qwen 3 VL
     - Qwen 3.8
     - Gemma 4
-- Video: generate a video from text prompt, and/or from the reference images
-    - Wan 2.2
-    - LTX 2.3
+- Video: generate a video from text prompt, and/or from the reference images/video
     - Minimax H3
+    - LTX 2.5
+
 - Copy-paste, undo-redo, resize, save, load, drag and drop, PNG, JPG, TGA, HEIC, ICO support
 
 ## How to use
