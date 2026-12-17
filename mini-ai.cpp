@@ -2228,22 +2228,6 @@ bool append_source(Movie& movie, const std::wstring& file, const std::wstring& o
 }
 } // namespace video_output
 
-static bool set_vulkan_environment(const char* key, const char* value)
-{
-	// The /MT executable and the Vulkan DLLs have separate CRT environment caches.
-	HMODULE crt = GetModuleHandleW(L"ucrtbase.dll");
-	auto putenvShared = crt ? (decltype(&_putenv_s))GetProcAddress(crt, "_putenv_s") : nullptr;
-	if (putenvShared && putenvShared(key, value ? value : "") == 0) return true;
-	return SetEnvironmentVariableA(key, value) != 0;
-}
-
-static void configure_vulkan_submissions()
-{
-	// Give Windows scheduling opportunities on long GGML graphs without excessive submit overhead.
-	constexpr char key[] = "GGML_VK_MAX_NODES_PER_SUBMIT";
-	if (!GetEnvironmentVariableA(key, nullptr, 0)) set_vulkan_environment(key, "64");
-}
-
 void generation()
 {
 	static std::mutex cancelMutex;
@@ -2553,27 +2537,6 @@ void generation()
 		{
 			const bool has_image = rgba != nullptr || !reference_images.empty();
 			const TEXT_MODEL language_model = text_model;
-			// Limit individual Vulkan allocations and submissions during Qwen3-VL inference.
-			// Leave user overrides intact and restore defaults before loading diffusion.
-			const bool qwen_gpu = language_model == TEXT_MODEL::QWEN_3_VL && !is_cpu && !is_text_encode_cpu;
-			struct VulkanSettings {
-				std::vector<const char*> added;
-				void set(const char* key, const char* value) {
-					if (!GetEnvironmentVariableA(key, nullptr, 0) && GetLastError() == ERROR_ENVVAR_NOT_FOUND &&
-						set_vulkan_environment(key, value))
-						added.push_back(key);
-				}
-				~VulkanSettings() {
-					for (auto key : added) set_vulkan_environment(key, nullptr);
-				}
-			} vk_settings;
-			if (qwen_gpu)
-			{
-				vk_settings.set("GGML_VK_DISABLE_ASYNC", "1");
-				vk_settings.set("GGML_VK_SERIALIZE_SUBMISSIONS", "1");
-				vk_settings.set("GGML_VK_FORCE_MAX_ALLOCATION_SIZE", "536870912");
-				vk_settings.set("GGML_VK_FORCE_MAX_BUFFER_SIZE", "536870912");
-			}
 			auto format_prompt = [&](const std::string& images) {
 				const std::string request = has_image && prompt.empty() ? "Describe the image in detail" : prompt;
 				if (language_model == TEXT_MODEL::GEMMA_4)
@@ -2606,6 +2569,7 @@ void generation()
 			LINK_DLL_FUNCTION(llama_context_default_params, llama);
 			LINK_DLL_FUNCTION(llama_model_load_from_file, llama);
 			LINK_DLL_FUNCTION(llama_init_from_model, llama);
+			LINK_DLL_FUNCTION(llama_n_batch, llama);
 			LINK_DLL_FUNCTION(llama_sampler_chain_init, llama);
 			LINK_DLL_FUNCTION(llama_sampler_chain_default_params, llama);
 			LINK_DLL_FUNCTION(llama_sampler_chain_add, llama);
@@ -2724,15 +2688,11 @@ void generation()
 
 			llama_model_params model_params = llama_model_default_params();
 			model_params.n_gpu_layers = (is_cpu || is_text_encode_cpu) ? 0 : -1;
-			// Keep 12B GPU allocations close to E4B. The smaller vision projector leaves room for more layers.
-			if (language_model == TEXT_MODEL::GEMMA_4 && model_params.n_gpu_layers != 0)
-				model_params.n_gpu_layers = has_image ? 34 : 28;
 			model_params.progress_callback = my_llama_progress_callback;
 			ggml_backend_dev_t llama_devs[2] = { nullptr, nullptr };
-			std::string resolved_llama_gpu;
 			if (!is_cpu && !is_text_encode_cpu)
 			{
-				ggml_backend_dev_t dev = select_best_ggml_gpu_device(ggml, selected_gpu_device, &resolved_llama_gpu);
+				ggml_backend_dev_t dev = select_best_ggml_gpu_device(ggml, selected_gpu_device);
 				if (dev)
 				{
 					llama_devs[0] = dev;
@@ -2747,7 +2707,6 @@ void generation()
 				ctx_params.type_k = GGML_TYPE_Q8_0;
 				ctx_params.type_v = GGML_TYPE_Q8_0;
 			}
-			if (qwen_gpu && !is_cuda_device_name(resolved_llama_gpu.c_str())) ctx_params.n_ubatch = 128;
 			set_progress(L"Loading model");
 			llama_model* model = (download_failed || cancel_request.load()) ? nullptr : llama_model_load_from_file(u8_model_path, model_params);
 			if (model && !cancel_request.load())
@@ -2887,7 +2846,6 @@ void generation()
 						mtmd_log_set(llama_callback, nullptr);
 
 						mtmd_context_params mtmd_params = mtmd_context_params_default();
-						mtmd_params.n_threads = 4;
 						mtmd_params.use_gpu = !is_cpu && !is_text_encode_cpu;
 						mtmd_params.progress_callback = [](float fraction, void*) {
 							set_progress(L"Loading vision model", int(fraction * 100));
@@ -2938,7 +2896,7 @@ void generation()
 								llama_pos n_past = 0;
 								if (mtmd_helper_get_n_tokens(chunks) >= ctx_params.n_ctx)
 									progress_errors += "The prompt and images exceed the text model context window.\n";
-								else if (mtmd_helper_eval_chunks(ctx_mtmd, ctx, chunks, n_past, 0, 512, true, &n_past) == 0)
+								else if (mtmd_helper_eval_chunks(ctx_mtmd, ctx, chunks, n_past, 0, (int)llama_n_batch(ctx), true, &n_past) == 0)
 								{
 									generate_completion(n_past, 1024);
 								}
@@ -2972,7 +2930,7 @@ void generation()
 								int past = 0;
 								while (past < n_prompt_tokens && !cancel_request.load())
 								{
-									const int count = (std::min)(n_prompt_tokens - past, (int)ctx_params.n_batch);
+									const int count = (std::min)(n_prompt_tokens - past, (int)llama_n_batch(ctx));
 									llama_batch batch = llama_batch_get_one(prompt_tokens.data() + past, count);
 									if (llama_decode(ctx, batch) != 0) break;
 									past += count;
@@ -3291,40 +3249,21 @@ void generation()
 			sd_opt_set_string(ctx_opt, "wtype", "auto");
 			sd_opt_set_int(ctx_opt, "n_threads", -1);
 			sd_opt_set_string(ctx_opt, "rng_type", "std_default");
-			sd_opt_set_bool(ctx_opt, "vae_conv_direct", false);
-			sd_opt_set_string(ctx_opt, "conv_direct_mode", "off");
-			sd_opt_set_bool(ctx_opt, "diffusion_flash_attn", true);
 			sd_opt_set_bool(ctx_opt, "run_once", true);
 			if (use_omni)
 				sd_opt_set_string(ctx_opt, "lora_apply_mode", "at_runtime");
 
 			const bool is_minimax_video = (mode == MODE::VIDEO && video_model == VIDEO_MODEL::MINIMAX_H3);
-			if (is_minimax_video)
-			{
-				// Low-VRAM & TDR-safe optimizations for MiniMax H3 (smaller attention dispatches + segmented compute)
-				sd_opt_set_string(ctx_opt, "model_args", "minimax_h3_attn_chunk_budget=0.05");
-				if (!is_cpu)
-				{
-					sd_opt_set_string(ctx_opt, "max_vram", "-1");
-				}
-			}
-
 			// Backend selection belongs to the context. Keep diffusion on the selected
 			// GPU (preferring CUDA / highest free VRAM discrete GPU in Auto mode).
-			const bool solVideo = is_minimax_video;
-			const bool cpuOnly = is_cpu;
 			std::string backend;
-			if (cpuOnly) backend = "cpu";
+			if (is_cpu) backend = "cpu";
 			else {
 				std::string resolved_gpu;
 				select_best_ggml_gpu_device(ggml, selected_gpu_device, &resolved_gpu);
 				backend = resolved_gpu;
 				if (is_text_encode_cpu) backend = backend.empty() ? "te=cpu" : "all=" + backend + ",te=cpu";
 			}
-			//if (solVideo && !source.empty() && !cpuOnly) {
-			//	if (!backend.empty() && backend.find('=') == std::string::npos) backend = "all=" + backend;
-			//	backend += backend.empty() ? "vae=cpu" : ",vae=cpu";
-			//}
 			const bool backendReady = backend.empty() || sd_opt_set_string(ctx_opt, "backend", backend.c_str()) == SD_STATUS_OK;
 			if (offload_to_cpu)
 			{
@@ -3503,18 +3442,6 @@ void generation()
 						sd_opt_set_int(vid_opt, "video_frames", requested);
 						sd_opt_set_int(vid_opt, "fps", modelFps);
 						sd_opt_set_int(vid_opt, "seed", seed);
-						//sd_opt_set_bool(vid_opt, "vae_tiling.temporal_tiling", !solVideo || aligned > 124);
-						//if (join && solVideo)
-						//{
-						//	if (sd_opt_set_int(vid_opt, "vae_tiling.tile_size_w", 192) != SD_STATUS_OK ||
-						//		sd_opt_set_int(vid_opt, "vae_tiling.tile_size_h", 192) != SD_STATUS_OK) return false;
-						//}
-						//else
-						//{
-						//	sd_opt_set_int(vid_opt, "vae_tiling.tile_size_w", 512);
-						//	sd_opt_set_int(vid_opt, "vae_tiling.tile_size_h", 512);
-						//	sd_opt_set_float(vid_opt, "vae_tiling.target_overlap", 0.25);
-						//}
 						if (join && is_minimax_video) {
 							std::string continuation = "Continue immediately from the end of the reference video, preserving the motion, camera, voices and ambient sound. ";
 							sd_opt_set_string(vid_opt, "prompt", (continuation + prompt).c_str());
@@ -3617,12 +3544,6 @@ void generation()
 					// Only enable VAE tiling above ~1 MP (and keep off for Qwen Image 2.1 to avoid seams).
 					const bool use_img_tiling = tiling_enabled && !use_omni && ((int64_t)img_w * img_h > 1024LL * 1024LL);
 					sd_opt_set_bool(img_opt, "vae_tiling.enabled", use_img_tiling);
-					//if (use_img_tiling)
-					//{
-					//	sd_opt_set_int(img_opt, "vae_tiling.tile_size_w", 512);
-					//	sd_opt_set_int(img_opt, "vae_tiling.tile_size_h", 512);
-					//	sd_opt_set_float(img_opt, "vae_tiling.target_overlap", 0.25);
-					//}
 					sd_opt_set_string(img_opt, "prompt", prompt.c_str());
 					sd_opt_set_string(img_opt, "negative_prompt", negative_prompt.c_str());
 
@@ -4528,7 +4449,6 @@ static void configure_cuda_dll_path()
 
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR lpCmdLine, _In_ int nCmdShow)
 {
-	configure_vulkan_submissions();
 	_wgetcwd(originalWorkingDir, MAX_PATH); // save original working dir at startup
 	configure_cuda_dll_path();
 	InitializeCriticalSection(&image_cs);
@@ -5465,7 +5385,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				AppendMenu(hCPUMenu, MF_STRING | (is_text_encode_cpu ? MF_CHECKED : 0), 1105, L"Use CPU for text encode (slow)");
 				AppendMenu(hCPUMenu, MF_STRING | (is_cpu ? MF_CHECKED : 0), 1106, L"Use CPU for everything (very slow)");
 				AppendMenu(hCPUMenu, MF_STRING | (tiling_enabled ? MF_CHECKED : 0), 1108, L"Use VAE tiling");
-				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hCPUMenu, L"Memory Options...");
+				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hCPUMenu, L"Options...");
 
 				HMENU hBatchCountMenu = CreatePopupMenu();
 				AppendMenu(hBatchCountMenu, MF_STRING | (batch_count == 1 ? MF_CHECKED : 0), 1111, L"1");
