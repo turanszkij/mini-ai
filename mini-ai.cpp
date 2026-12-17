@@ -111,6 +111,23 @@ static const int button_height = 45; // height of all the buttons on the bottom 
 static const int splitter_thickness = 8; // image/textbox separator thickness
 static const int reference_image_area_height = 120; // fixed height area for reference images
 static bool is_dragging = false; // separator dragging
+// UI-only transform relative to the fitted image. Never resize the generation input.
+struct CanvasView
+{
+	double zoom = 1.0, x = 0, y = 0;
+
+	void zoom_at(POINT pt, int delta)
+	{
+		const double next = std::clamp(zoom * std::pow(1.2, double(delta) / WHEEL_DELTA), 1.0 / 32, 64.0);
+		const double ratio = next / zoom;
+		x += (pt.x + 0.5 - w2 * 0.5 - x) * (1 - ratio);
+		y += (pt.y + 0.5 - h2 * 0.5 - y) * (1 - ratio);
+		zoom = next;
+	}
+};
+static CanvasView canvas;
+static std::atomic<bool> reset_canvas_on_paint{ false };
+
 static bool offload_to_cpu = false; // keep parameters offloaded to CPU (can help with out of memory)
 static bool is_text_encode_cpu = false; // cpu or gpu execution preference for text encode phase (can help with out of memory)
 static bool is_cpu = false; // cpu or gpu execution preference
@@ -892,6 +909,7 @@ struct HistoryEntry
 };
 static std::vector<HistoryEntry> history;
 static int history_index = -1;
+static std::atomic<bool> unsaved_preview{ false };
 static const int max_history_count = 100;
 
 void get_content_size(int& out_w, int& out_h)
@@ -1308,7 +1326,7 @@ void update_undo_redo_states()
 	EnableWindow(hBtnUndo, history_index > 0);
 	EnableWindow(hBtnRedo, history_index < (int)history.size() - 1);
 }
-void push_history(unsigned char* raw_rgba, int width, int height, bool save_output = false, int batch_index = 0, const wchar_t* video_path = nullptr)
+bool push_history(unsigned char* raw_rgba, int width, int height, bool save_output = false, int batch_index = 0, const wchar_t* video_path = nullptr)
 {
 	int out_size = 0;
 	unsigned char* png_data = nullptr;
@@ -1316,8 +1334,11 @@ void push_history(unsigned char* raw_rgba, int width, int height, bool save_outp
 	if (raw_rgba != nullptr)
 	{
 		png_data = stbi_write_png_to_mem(raw_rgba, width * 4, width, height, 4, &out_size);
+		if (!png_data) return false;
 	}
 
+	reset_canvas_on_paint = true;
+	unsaved_preview = false;
 	while (history.size() > (size_t)(history_index + 1))
 	{
 		if (history.back().data != nullptr)
@@ -1374,10 +1395,13 @@ void push_history(unsigned char* raw_rgba, int width, int height, bool save_outp
 	}
 
 	update_undo_redo_states();
+	return true;
 }
 void load_history_entry()
 {
 	if (history_index < 0 || history_index >= (int)history.size()) return;
+	unsaved_preview = false;
+	reset_canvas_on_paint = true;
 
 	clear_video_player();
 	if (rgba) { free(rgba); rgba = nullptr; }
@@ -3093,6 +3117,7 @@ void generation()
 								rgba = (unsigned char*)malloc((size_t)w * h * 4);
 								if (rgba)
 								{
+									unsaved_preview = true;
 									if (fc == 4)
 										memcpy(rgba, fdata, (size_t)w * h * 4);
 									else
@@ -4447,6 +4472,136 @@ static void configure_cuda_dll_path()
 	SetEnvironmentVariableW(L"PATH", new_path.c_str());
 }
 
+// Share pixel sampling between the display DIB and the transparent RGBA cut.
+static void render_canvas(unsigned char* dst, bool raw_image)
+{
+	const int cell = 32;
+	const bool draw_video = has_video && video_frame_rgba && video_frame_w > 0 && video_frame_h > 0;
+	if (reset_canvas_on_paint.exchange(false)) canvas = {};
+
+	// Fit source into (w2,h2) preserving aspect — same logic as still images
+	int fit_w = 0, fit_h = 0;
+	int src_w = 0, src_h = 0;
+	const unsigned char* src_pixels = nullptr;
+	if (draw_video)
+	{
+		src_w = video_frame_w;
+		src_h = video_frame_h;
+		src_pixels = video_frame_rgba;
+		const float src_aspect = (float)src_w / (float)src_h;
+		if ((float)w2 / src_aspect <= (float)h2)
+		{
+			fit_w = w2;
+			fit_h = (int)((float)w2 / src_aspect + 0.5f);
+		}
+		else
+		{
+			fit_h = h2;
+			fit_w = (int)((float)h2 * src_aspect + 0.5f);
+		}
+		if (fit_w < 1) fit_w = 1;
+		if (fit_h < 1) fit_h = 1;
+	}
+	else
+	{
+		const bool native = canvas.zoom > 1 && rgba && w > 0 && h > 0;
+		src_w = native ? w : disp_w;
+		src_h = native ? h : disp_h;
+		src_pixels = native ? rgba : rgba2;
+		fit_w = disp_w;
+		fit_h = disp_h;
+	}
+	// Map visible pixels back to the source. Memory stays independent of zoom.
+	const CanvasView view = has_video ? CanvasView{} : canvas;
+	const double width = fit_w * view.zoom, height = fit_h * view.zoom;
+	// Keep video aligned to the original integer frame origin.
+	const double ox = draw_video ? (w2 - fit_w) / 2 : (w2 - width) * 0.5 + view.x - 0.5;
+	const double oy = draw_video ? (h2 - fit_h) / 2 : (h2 - height) * 0.5 + view.y - 0.5;
+	const double dx = width > 0 ? src_w / width : 0;
+	const double dy = height > 0 ? src_h / height : 0;
+	static std::vector<int> columns;
+	columns.resize(w2);
+	for (int x = 0; x < w2; ++x)
+	{
+		const double sx = (x - ox) * dx;
+		columns[x] = dx > 0 && sx >= 0 && sx < src_w ? (int)sx : -1;
+	}
+	for (int y = 0; y < h2; ++y)
+	{
+		const double sy = (y - oy) * dy;
+		const unsigned char* row = src_pixels && dy > 0 && sy >= 0 && sy < src_h
+			? src_pixels + (size_t)sy * src_w * 4 : nullptr;
+		for (int x = 0; x < w2; ++x)
+		{
+			const unsigned char cb = (((x / cell) + (y / cell)) & 1) ? 25 : 35;
+			unsigned char a = 0;
+			unsigned char sr = 0, sg = 0, sb = 0;
+			if (row && columns[x] >= 0)
+			{
+				const unsigned char* p = row + (size_t)columns[x] * 4;
+				if (draw_video)
+				{
+					sb = p[0]; sg = p[1]; sr = p[2]; a = p[3] ? p[3] : 255; // BGRA
+				}
+				else
+				{
+					sr = p[0]; sg = p[1]; sb = p[2]; a = p[3]; // RGBA
+				}
+			}
+			if (raw_image)
+			{
+				dst[0] = sr;
+				dst[1] = sg;
+				dst[2] = sb;
+				dst[3] = a;
+				dst += 4;
+				continue;
+			}
+			const unsigned char inv = 255 - a;
+			dst[0] = (sb * a + cb * inv) / 255; // B
+			dst[1] = (sg * a + cb * inv) / 255; // G
+			dst[2] = (sr * a + cb * inv) / 255; // R
+			dst[3] = 255;
+			dst += 4;
+		}
+	}
+}
+
+static bool can_cut_canvas()
+{
+	return !is_generating.load() && !has_video && rgba && rgba2 && w2 > 0 && h2 > 0;
+}
+
+static void cut_to_canvas()
+{
+	if (!can_cut_canvas()) return;
+	auto* pixels = (unsigned char*)malloc((size_t)w2 * h2 * 4);
+	if (pixels) render_canvas(pixels, true);
+
+	// A cancelled generation can leave a preview that isn't in history yet.
+	if (!pixels || (unsaved_preview && !push_history(rgba, w, h)) || !push_history(pixels, w2, h2))
+	{
+		free(pixels);
+		MessageBox(window, L"Could not store the canvas image in history.", L"Cut to canvas", MB_ICONERROR);
+		return;
+	}
+	free(rgba);
+	rgba = pixels;
+	w = w2;
+	h = h2;
+	redraw();
+}
+
+static bool canvas_hit(POINT pt)
+{
+	return !has_video && disp_w > 0 && disp_h > 0 && pt.x >= 0 && pt.y >= 0 && pt.x < w2 && pt.y < h2;
+}
+
+static POINT mouse_point(LPARAM coords)
+{
+	return { (short)LOWORD(coords), (short)HIWORD(coords) };
+}
+
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR lpCmdLine, _In_ int nCmdShow)
 {
 	_wgetcwd(originalWorkingDir, MAX_PATH); // save original working dir at startup
@@ -4529,6 +4684,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 
 	static bool exiting = false;
 	static auto WndProc = [](HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) -> LRESULT {
+		static bool panning = false;
+		static POINT last_pan = {};
+		auto repaint_canvas = [&]() {
+			RECT area = { 0, 0, w2, h2 };
+			InvalidateRect(hWnd, &area, FALSE);
+		};
 		switch (message)
 		{
 		case WM_SIZE:
@@ -4743,77 +4904,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				// Checkerboard + image/video into the top h2 rows
 				EnterCriticalSection(&image_cs);
 				if (video_cs_inited) EnterCriticalSection(&video_cs);
-				unsigned char* dst = (unsigned char*)bits;
-				const int cell = 32;
-				const bool draw_video = has_video && video_frame_rgba && video_frame_w > 0 && video_frame_h > 0;
-
-				// Fit source into (w2,h2) preserving aspect — same logic as still images
-				int fit_w = 0, fit_h = 0;
-				int src_w = 0, src_h = 0;
-				const unsigned char* src_pixels = nullptr;
-				if (draw_video)
-				{
-					src_w = video_frame_w;
-					src_h = video_frame_h;
-					src_pixels = video_frame_rgba;
-					const float src_aspect = (float)src_w / (float)src_h;
-					if ((float)w2 / src_aspect <= (float)h2)
-					{
-						fit_w = w2;
-						fit_h = (int)((float)w2 / src_aspect + 0.5f);
-					}
-					else
-					{
-						fit_h = h2;
-						fit_w = (int)((float)h2 * src_aspect + 0.5f);
-					}
-					if (fit_w < 1) fit_w = 1;
-					if (fit_h < 1) fit_h = 1;
-				}
-				else
-				{
-					src_w = disp_w;
-					src_h = disp_h;
-					src_pixels = rgba2;
-					fit_w = disp_w;
-					fit_h = disp_h;
-				}
-				const int ox = (w2 - fit_w) / 2;
-				const int oy = (h2 - fit_h) / 2;
-				for (int y = 0; y < h2; ++y)
-				{
-					for (int x = 0; x < w2; ++x)
-					{
-						const unsigned char cb = (((x / cell) + (y / cell)) & 1) ? 25 : 35;
-						unsigned char a = 0;
-						unsigned char sr = 0, sg = 0, sb = 0;
-						if (src_pixels && fit_w > 0 && fit_h > 0 && x >= ox && x < ox + fit_w && y >= oy && y < oy + fit_h)
-						{
-							int sx, sy;
-							if (draw_video)
-							{
-								// nearest-neighbor scale from native frame to fitted size
-								sx = (int)((int64_t)(x - ox) * src_w / fit_w);
-								sy = (int)((int64_t)(y - oy) * src_h / fit_h);
-								if (sx >= src_w) sx = src_w - 1;
-								if (sy >= src_h) sy = src_h - 1;
-								const unsigned char* p = src_pixels + ((size_t)sy * src_w + sx) * 4;
-								sb = p[0]; sg = p[1]; sr = p[2]; a = p[3] ? p[3] : 255; // BGRA
-							}
-							else
-							{
-								const unsigned char* p = src_pixels + ((size_t)(y - oy) * src_w + (x - ox)) * 4;
-								sr = p[0]; sg = p[1]; sb = p[2]; a = p[3]; // RGBA
-							}
-						}
-						const unsigned char inv = 255 - a;
-						dst[0] = (sb * a + cb * inv) / 255; // B
-						dst[1] = (sg * a + cb * inv) / 255; // G
-						dst[2] = (sr * a + cb * inv) / 255; // R
-						dst[3] = 255;
-						dst += 4;
-					}
-				}
+				render_canvas((unsigned char*)bits, false);
 				if (video_cs_inited) LeaveCriticalSection(&video_cs);
 				LeaveCriticalSection(&image_cs);
 
@@ -5360,6 +5451,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 			{
 				HMENU hMenu = CreatePopupMenu();
 				AppendMenu(hMenu, MF_STRING, 1099, L"New image");
+				AppendMenu(hMenu, MF_STRING, 1098, L"Reset canvas");
+				AppendMenu(hMenu, MF_STRING | (can_cut_canvas() ? MF_ENABLED : MF_GRAYED), 1097, L"Cut to canvas");
 				AppendMenu(hMenu, MF_STRING, 1100, L"Copy (Ctrl + C)");
 				AppendMenu(hMenu, MF_STRING, 1101, L"Paste (Ctrl + V)");
 				if (get_ref_container_height() > 0)
@@ -5472,7 +5565,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				GetCursorPos(&pt);
 				int selection = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hWnd, NULL);
 
-				if (selection == 1099) { // New image
+				if (selection == 1097) {
+					cut_to_canvas();
+				}
+				else if (selection == 1098) {
+					canvas = {};
+					repaint_canvas();
+				}
+				else if (selection == 1099) { // New image
 					clear_video_player();
 					if (rgba) { free(rgba); rgba = nullptr; }
 					if (rgba2) { free(rgba2); rgba2 = nullptr; }
@@ -5787,8 +5887,37 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 		}
 		break;
 
+		case WM_MOUSEWHEEL:
+		{
+			POINT pt = mouse_point(lParam);
+			ScreenToClient(hWnd, &pt);
+			if (!canvas_hit(pt)) return DefWindowProc(hWnd, message, wParam, lParam);
+			canvas.zoom_at(pt, GET_WHEEL_DELTA_WPARAM(wParam));
+			repaint_canvas();
+			return 0;
+		}
+		case WM_MBUTTONDOWN:
+			if (!is_dragging && !video_seeking && canvas_hit(mouse_point(lParam)))
+			{
+				last_pan = mouse_point(lParam);
+				SetCapture(hWnd);
+				panning = GetCapture() == hWnd;
+				if (panning) SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+			}
+			return 0;
+		case WM_MBUTTONUP:
+			if (panning) ReleaseCapture();
+			return 0;
+		case WM_CAPTURECHANGED:
+			if (panning)
+			{
+				panning = false;
+				SetCursor(LoadCursor(NULL, IDC_ARROW));
+			}
+			return 0;
 		case WM_LBUTTONDOWN:
 		{
+			if (panning) return 0;
 			int mouse_x = LOWORD(lParam);
 			int mouse_y = HIWORD(lParam);
 
@@ -5861,6 +5990,15 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 
 		case WM_MOUSEMOVE:
 		{
+			if (panning)
+			{
+				const POINT pt = mouse_point(lParam);
+				canvas.x += pt.x - last_pan.x;
+				canvas.y += pt.y - last_pan.y;
+				last_pan = pt;
+				repaint_canvas();
+				return 0;
+			}
 			int mouse_x = LOWORD(lParam);
 			int mouse_y = HIWORD(lParam);
 
@@ -6113,6 +6251,13 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 	MSG msg = {};
 	while (!exiting && GetMessage(&msg, NULL, 0, 0))
 	{
+		// Wheel messages can target the focused edit control even over the canvas.
+		if (msg.message == WM_MOUSEWHEEL && IsChild(window, msg.hwnd))
+		{
+			POINT pt = mouse_point(msg.lParam);
+			ScreenToClient(window, &pt);
+			if (canvas_hit(pt)) msg.hwnd = window;
+		}
 		if (!TranslateAccelerator(window, hAccel, &msg))
 		{
 			TranslateMessage(&msg);
