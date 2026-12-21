@@ -1118,6 +1118,121 @@ static VIDEO_MODEL video_request_model()
 	return video_model;
 }
 
+// Each bit is persisted per mode. Keep existing bit assignments stable.
+namespace lora
+{
+	constexpr DWORD DeJPEG = 1u << 0;
+	constexpr DWORD PixelArt = 1u << 1;
+	constexpr DWORD Eyes = 1u << 2;
+	constexpr DWORD Realism = 1u << 3;
+	constexpr DWORD Consistency = 1u << 4;
+	constexpr DWORD Angle = 1u << 5;
+	constexpr DWORD Face = 1u << 6;
+	constexpr DWORD Viggle = 1u << 7;
+	constexpr DWORD Exposure = 1u << 8;
+	constexpr DWORD Light = 1u << 9;
+	constexpr DWORD Character = 1u << 10;
+	constexpr DWORD People = 1u << 11;
+	constexpr DWORD Camera = 1u << 12;
+	constexpr DWORD Physics = 1u << 13;
+	struct Preset
+	{
+		DWORD bit;
+		const wchar_t* name;
+		float strength;
+		const wchar_t* repo;
+		const wchar_t* file;
+		UINT64 bytes;
+		const wchar_t* ref_file = nullptr;
+		UINT64 ref_bytes = 0;
+	};
+	constexpr Preset presets[] = {
+		{ DeJPEG, L"DeJPEG", 1.0f, L"wcde/Z-Image-Turbo-DeJPEG-Lora",
+			L"dejpeg_v3.safetensors", 680326512ULL },
+		{ PixelArt, L"Pixel art", 1.0f, L"tarn59/pixel_art_style_lora_z_image_turbo",
+			L"pixel_art_style_z_image_turbo.safetensors", 170128328ULL },
+		{ Eyes, L"Detailed Eyes", 1.0f, L"bdsqlsz/qinglong_DetailedEyes_Z-Image",
+			L"qinglong_detailedeye_z-imageV2comfy.safetensors", 381587708ULL },
+		{ Realism, L"Realism", 1.0f, L"suayptalha/Z-Image-Turbo-Realism-LoRA",
+			L"pytorch_lora_weights.safetensors", 85094800ULL },
+		{ Consistency, L"Consistency V2", 1.0f, L"dx8152/Flux2-Klein-9B-Consistency",
+			L"Flux2-Klein-9B-consistency-V2.safetensors", 331379608ULL },
+		{ Angle, L"Sint Angle", 1.0f, L"Sapiensinteticos/Sint-Angle-FLUX-3-Klein-LoRA",
+			L"sint-angle-flux-3-klein_klein-1-0.safetensors", 80381360ULL },
+		{ Face, L"Best Face Swap", 1.0f, L"Alissonerdx/BFS-Best-Face-Swap",
+			L"bfs_head_v1.1_qwen_2.1.safetensors", 260096144ULL },
+		{ Viggle, L"Viggle Turbo", 1.0f, L"Viggle/Qwen-Image-2.1-viggle-turbo",
+			L"Qwen-Image-2.1-viggle-turbo-v0.3-6step-lora-r128.safetensors", 679604800ULL },
+		{ Exposure, L"Natural Exposure", 1.0f, L"prithivMLmods/Qwen-Image-2.1-Natural-Exposure-LoRA",
+			L"Qwen-Image-2.1-Natural-Exposure-LoRA-4000.safetensors", 83943952ULL },
+		{ Light, L"LightX2V Turbo", 1.0f, L"lightx2v/Minimax-h3-Turbo",
+			L"minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors", 1956193000ULL,
+			L"minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors", 1956193000ULL },
+		{ Character, L"Character Swap", 1.0f, L"akatz-ai/MiniMax-H3-Character-Swap-LoRA",
+			L"h3_character_swap_v1.5.safetensors", 155110792ULL },
+		{ People, L"Realism People", 1.0f, L"fal/MiniMax-H3-Realism-People-LoRA",
+			L"h3-realism-people-t2v-i2v-r2v.safetensors", 131229656ULL },
+		{ Camera, L"Camera Motion", 0.9f, L"Jojocodex/minimax-h3-Camera-Motion-lora",
+			L"camera_motion_h3_lora_v1_3000_pruned.safetensors", 155109680ULL },
+		{ Physics, L"Spatial Physics", 0.4f, L"Jojocodex/minimax-h3-spatial-physics-lora",
+			L"wushu_spatial_physics_clean_3000_pruned.safetensors", 155109672ULL },
+	};
+	constexpr int menu_base = 1600;
+	constexpr int clear = 1699;
+	static DWORD generate = 0, edit = 0, video = 0;
+
+	static DWORD& selection(MODE m)
+	{
+		return m == MODE::VIDEO ? video : m == MODE::IMAGE_EDIT ? edit : generate;
+	}
+
+	static IMAGE_MODEL image_for_mode()
+	{
+		if (mode == MODE::IMAGE_EDIT)
+		{
+			switch (edit_model)
+			{
+			case EDIT_MODEL::FLUX2_KLEIN_9B: return IMAGE_MODEL::FLUX2_KLEIN_9B;
+			case EDIT_MODEL::FLUX3_KLEIN: return IMAGE_MODEL::FLUX3_KLEIN;
+			case EDIT_MODEL::QWEN_IMAGE_2_1: return IMAGE_MODEL::QWEN_IMAGE_2_1;
+			}
+		}
+		return image_model;
+	}
+
+	static DWORD available(MODE m, IMAGE_MODEL image, VIDEO_MODEL movie)
+	{
+		if (m == MODE::VIDEO)
+			return movie == VIDEO_MODEL::MINIMAX_H3 ? Light | Character | People | Camera | Physics : 0;
+		if (m == MODE::ASK) return 0;
+		const bool editing = m == MODE::IMAGE_EDIT;
+		switch (image)
+		{
+		case IMAGE_MODEL::Z_IMAGE_TURBO: return editing ? 0 : DeJPEG | PixelArt | Eyes | Realism;
+		case IMAGE_MODEL::FLUX2_KLEIN_9B: return editing ? Consistency : 0;
+		case IMAGE_MODEL::FLUX3_KLEIN: return editing ? Angle : 0;
+		case IMAGE_MODEL::QWEN_IMAGE_2_1: return editing ? Face | Exposure | Viggle : Viggle;
+		default: return 0;
+		}
+	}
+
+	static void apply_triggers(DWORD mask, std::string& prompt)
+	{
+		auto prepend = [&](DWORD bit, const char* text) {
+			if ((mask & bit) && prompt.find(text) == std::string::npos)
+				prompt = std::string(text) + " " + prompt;
+		};
+		prepend(PixelArt, "Pixel art style.");
+		prepend(Realism, "Realism");
+		prepend(Exposure, "Transform the image with balanced neutral exposure.");
+		prepend(Face, "Replace the head in <image1> with the head from <image2>.");
+		prepend(Character, "Replace the selected person in <Video 1> with the character in <Picture 1>.");
+		prepend(Camera, "camera motion,");
+		prepend(People, "r34l1sm");
+		if ((mask & Angle) && prompt.empty()) prompt = "Orbit the camera 90 degrees to the right around the subject.";
+	}
+}
+
 // Publish the counter and label together. SD callback strings are borrowed
 // only for the duration of the callback, and painting runs on the UI thread.
 struct GenerationProgress
@@ -2168,11 +2283,11 @@ struct Track {
 	}
 };
 
-bool append_source(Movie& movie, const std::wstring& file, const std::wstring& output, bool generateAudio) {
+bool append_source(Movie& movie, const std::wstring& file, const std::wstring& output, bool generateAudio, int referenceFrames = 0) {
 	Track v, a;
 	bool silent = false;
 	if (!v.open(file.c_str(), true, silent) || !a.open(file.c_str(), false, silent) ||
-		!movie.open(output, generateAudio || !silent)) return false;
+		(!referenceFrames && !movie.open(output, generateAudio || !silent))) return false;
 
 	std::vector<float> packet;
 	bool ok = true;
@@ -2215,6 +2330,19 @@ bool append_source(Movie& movie, const std::wstring& file, const std::wstring& o
 		int64_t target = (until*movie.fps + (v.ended ? ticks/2 : movie.fps))/ticks;
 		if (v.ended && haveFrame) target = max(target, 1LL);
 		while (haveFrame && movie.frames < target) {
+			// A character edit uses the source as conditioning, never as an output prefix.
+			if (referenceFrames) {
+				if (cancel_request.load()) return false;
+				movie.context.push_back(scaled);
+				++movie.frames;
+				if (!silent) {
+					for (int i = 0; i < rate / movie.fps; ++i)
+						for (int c = 0; c < 2; ++c) movie.tail.push_back(read(i, c));
+					if (!ok) return false;
+				}
+				if (movie.frames >= referenceFrames) return true;
+				continue;
+			}
 			if (cancel_request.load() || !movie.frame(scaled.data()) || !movie.soundtrack(read) || !ok) return false;
 		}
 		if (v.ended) break;
@@ -2277,11 +2405,23 @@ void generation()
 
 	const std::wstring source = mode == MODE::VIDEO && has_video ? current_video_path : L"";
 	const VIDEO_MODEL requestModel = video_request_model();
+	const auto active_image_model = lora::image_for_mode();
+	const DWORD adapters = lora::selection(mode) & lora::available(mode, active_image_model, requestModel);
+	if ((adapters & lora::Face) && (!rgba || reference_images.empty()))
+	{
+		MessageBox(window, L"Best Face Swap needs a target on the canvas and a reference image for the new head.", L"Lora", MB_ICONINFORMATION);
+		return;
+	}
+	if ((adapters & lora::Character) && (source.empty() || reference_images.empty()))
+	{
+		MessageBox(window, L"Character Swap needs a source video and a character reference image.", L"Lora", MB_ICONINFORMATION);
+		return;
+	}
 	const bool useCanvasImage = mode == MODE::VIDEO && !has_video && rgba != nullptr;
 	set_progress(L"Preparing generation");
 	is_generating.store(true);
 	clear_video_player();
-	std::thread worker([source, fps = video_fps, seconds = video_seconds,
+	std::thread worker([source, active_image_model, adapters, fps = video_fps, seconds = video_seconds,
 		preview_interval = preview_interval,
 		canvasWidth = w2, canvasHeight = h2, video_model = requestModel, useCanvasImage, mode = mode] {
 		// Restore the stopped source on cancellation or failure, including early exits.
@@ -2328,16 +2468,6 @@ void generation()
 			seedfile.close();
 		}
 
-		IMAGE_MODEL active_image_model = image_model;
-		if (mode == MODE::IMAGE_EDIT)
-		{
-			switch (edit_model)
-			{
-			case EDIT_MODEL::FLUX2_KLEIN_9B: active_image_model = IMAGE_MODEL::FLUX2_KLEIN_9B; break;
-			case EDIT_MODEL::FLUX3_KLEIN: active_image_model = IMAGE_MODEL::FLUX3_KLEIN; break;
-			case EDIT_MODEL::QWEN_IMAGE_2_1: active_image_model = IMAGE_MODEL::QWEN_IMAGE_2_1; break;
-			}
-		}
 		const bool use_omni = mode != MODE::VIDEO && active_image_model == IMAGE_MODEL::QWEN_IMAGE_2_1;
 		const bool use_flux3 = (mode == MODE::IMAGE_GENERATE || mode == MODE::IMAGE_EDIT) && active_image_model == IMAGE_MODEL::FLUX3_KLEIN;
 		std::string negative_prompt = (use_omni || use_flux3) ? "" : "ugly, deformed, bad anatomy, extra limbs, poorly drawn hands, missing fingers, blurry, low quality, worst quality, text, watermark, signature, jpeg artifacts";
@@ -3138,7 +3268,27 @@ void generation()
 			wchar_t audio_vae_path[MAX_PATH] = {};
 			wchar_t text_encoder_path[MAX_PATH] = {};
 			wchar_t diffusion_model_path[MAX_PATH] = {};
-			char u8_turbo_path[MAX_PATH] = {};
+			const bool viggle = (adapters & lora::Viggle) != 0;
+			std::deque<std::string> lora_paths;
+			std::vector<sd_lora_t> loras;
+			auto add_lora = [&](const wchar_t* repo, const wchar_t* file, UINT64 bytes, float strength, bool bundled = false) {
+				auto dir = std::filesystem::path(models_path);
+				if (!bundled) dir = dir / L"loras" / repo;
+				std::error_code ec;
+				std::filesystem::create_directories(dir, ec);
+				if (ec) {
+					download_failed = true;
+					progress_errors += "Could not create the LoRA directory.\n";
+					return;
+				}
+				const auto path = dir / file;
+				const std::wstring url = std::wstring(L"https://huggingface.co/") + repo + L"/resolve/main/" + file + L"?download=true";
+				EnsureModelExists(url.c_str(), path.c_str(), bytes);
+				if (download_failed || cancel_request.load()) return;
+				auto utf8 = path.u8string();
+				lora_paths.emplace_back(utf8.begin(), utf8.end());
+				loras.push_back({ false, strength, lora_paths.back().c_str() });
+			};
 			wchar_t llm_vision_model_path[MAX_PATH] = {};
 			wchar_t embeddings_connectors_path[MAX_PATH] = {};
 
@@ -3173,7 +3323,15 @@ void generation()
 						// Both I2V (init_image) and Ref2VA (ref_images) feed image frames through the Qwen3-VL vision tower
 						ensure_qwen_vision(llm_vision_model_path);
 					}
-					if (!useRef2VA)
+					// HyperFlow Flash removes blocks and factorizes layers targeted by standard H3 LoRAs.
+					if (adapters)
+					{
+						const wchar_t* file = useRef2VA ? L"minimax_h3_ref2va_pruned-Q3_K.gguf" : L"minimax_h3_fl2va_pruned-Q3_K.gguf";
+						_snwprintf(diffusion_model_path, MAX_PATH, L"%s/models/%s", originalWorkingDir, file);
+						const auto url = std::wstring(L"https://huggingface.co/unsloth/MiniMax-H3-GGUF/resolve/main/") + file + L"?download=true";
+						EnsureModelExists(url.c_str(), diffusion_model_path, useRef2VA ? 8716105824ULL : 8759328864ULL);
+					}
+					else if (!useRef2VA)
 					{
 						_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/minimax_h3_fl2va_hyperflow_flash_14b-Q3_K_M.gguf");
 						EnsureModelExists(L"https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash/resolve/main/fl2va_gguf/minimax_h3_fl2va_hyperflow_flash_14b-Q3_K_M.gguf?download=true", diffusion_model_path);
@@ -3214,10 +3372,9 @@ void generation()
 				EnsureModelExists(L"https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors?download=true", vae_path, 675509688ULL);
 				EnsureModelExists(L"https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf?download=true", text_encoder_path, 5027784800ULL);
 				EnsureModelExists(L"https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized/resolve/main/qwen-image-2.1-step90000-Q4_K_M.gguf?download=true", diffusion_model_path, 4474346272ULL);
-				wchar_t turbo_path[MAX_PATH] = {};
-				_snwprintf(turbo_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/chatrlabs-omni-turbo-8step-fp32.safetensors");
-				EnsureModelExists(L"https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1/resolve/main/chatrlabs-omni-turbo-8step-fp32.safetensors?download=true", turbo_path, 671148320ULL);
-				WideCharToMultiByte(CP_UTF8, 0, turbo_path, -1, u8_turbo_path, MAX_PATH, nullptr, nullptr);
+				if (!viggle)
+					add_lora(L"chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1",
+						L"chatrlabs-omni-turbo-8step-fp32.safetensors", 671148320ULL, 1.0f, true);
 
 				if (mode == MODE::IMAGE_EDIT)
 				{
@@ -3264,6 +3421,15 @@ void generation()
 			WideCharToMultiByte(CP_UTF8, 0, llm_vision_model_path, -1, u8_llm_vision_model_path, MAX_PATH, nullptr, nullptr);
 			WideCharToMultiByte(CP_UTF8, 0, embeddings_connectors_path, -1, u8_embeddings_connectors_path, MAX_PATH, nullptr, nullptr);
 
+			for (const auto& preset : lora::presets)
+			{
+				if (!(adapters & preset.bit)) continue;
+				const bool ref = useRef2VA && preset.ref_file;
+				add_lora(preset.repo, ref ? preset.ref_file : preset.file,
+					ref ? preset.ref_bytes : preset.bytes, preset.strength);
+			}
+			// Keep the editable prompt and prompt.txt free of automatic triggers.
+			lora::apply_triggers(adapters, prompt);
 			sd_ctx_opt_t* ctx_opt = sd_ctx_opt_create();
 			if (u8_vae_path[0]) sd_opt_set_string(ctx_opt, "vae_path", u8_vae_path);
 			if (u8_audio_vae_path[0]) sd_opt_set_string(ctx_opt, "audio_vae_path", u8_audio_vae_path);
@@ -3275,7 +3441,7 @@ void generation()
 			sd_opt_set_int(ctx_opt, "n_threads", -1);
 			sd_opt_set_string(ctx_opt, "rng_type", "std_default");
 			sd_opt_set_bool(ctx_opt, "run_once", true);
-			if (use_omni)
+			if (!loras.empty())
 				sd_opt_set_string(ctx_opt, "lora_apply_mode", "at_runtime");
 
 			const bool is_minimax_video = (mode == MODE::VIDEO && video_model == VIDEO_MODEL::MINIMAX_H3);
@@ -3340,13 +3506,19 @@ void generation()
 							1.0f, 0.993909776f, 0.9842875f, 0.966063678f, 0.923076928f, 0.834942341f, 0.696852028f, 0.468753338f, 0.0f
 						};
 						sd_opt_set_string(vid_opt, "sample.method", "euler");
-						sd_opt_set_int(vid_opt, "sample.steps", 8);
+						const bool turbo = (adapters & lora::Light) != 0;
+						sd_opt_set_int(vid_opt, "sample.steps", turbo ? 4 : adapters ? 20 : 8);
 						sd_opt_set_float(vid_opt, "sample.flow_shift", 12.0);
-						sd_opt_set_floats(vid_opt, "sample.sigmas", hyperflow_h3_flash_8_sigmas, ARRAYSIZE(hyperflow_h3_flash_8_sigmas));
-						sd_opt_set_float(vid_opt, "sample.guidance.txt_cfg", 1.0);
+						if (!adapters)
+							sd_opt_set_floats(vid_opt, "sample.sigmas", hyperflow_h3_flash_8_sigmas, ARRAYSIZE(hyperflow_h3_flash_8_sigmas));
+						else if (turbo)
+							sd_opt_set_string(vid_opt, "sample.scheduler", "simple");
+						sd_opt_set_float(vid_opt, "sample.guidance.txt_cfg", 1.0f);
 					}
 
 					auto render = [&]() -> bool {
+						if (!loras.empty() && sd_opt_set_loras(vid_opt, "loras", loras.data(), loras.size()) != SD_STATUS_OK)
+							return false;
 						auto imageTensor = [&](const unsigned char* pixels, int width, int height) -> sd_tensor_t* {
 							if (!pixels || width <= 0 || height <= 0) return nullptr;
 							auto rgb = rgba2ref(pixels, width, height);
@@ -3398,21 +3570,25 @@ void generation()
 						for (int i = 1; std::filesystem::exists(file, ec); ++i)
 							file = dir / (name.str() + L"-" + std::to_wstring(i) + L".mp4");
 
-						video_output::Movie movie(w2, h2, fps, is_minimax_video && !source.empty());
+						const bool swap = (adapters & lora::Character) != 0;
+						video_output::Movie movie(w2, h2, fps, is_minimax_video && !source.empty() && !swap);
+						video_output::Movie reference(w2, h2, 24, true);
 						const bool generateAudio = true;
 						if (!source.empty()) set_progress(L"Reading source video");
-						if (!source.empty() && !video_output::append_source(movie, source, file.wstring(), generateAudio)) {
+						if (!source.empty() && !video_output::append_source(swap ? reference : movie, source,
+							file.wstring(), generateAudio, swap ? seconds * 24 : 0)) {
 							final_errors = "Could not decode or encode the open video and its soundtrack.";
 							return false;
 						}
-						if (source.empty() && !movie.open(file.wstring(), generateAudio)) {
+						if ((source.empty() || swap) && !movie.open(file.wstring(), generateAudio)) {
 							final_errors = "Could not initialize the MP4 encoder.";
 							return false;
 						}
 
 						// Ref2VA takes a paired video/audio reference, never an init_image.
 						auto condition = [&]() -> bool {
-							if (!movie.frames) return true;
+							auto& input = swap ? reference : movie;
+							if (!input.frames) return true;
 							if (!is_minimax_video) {
 								int64_t shape[] = {3, w2, h2};
 								auto t = sd_tensor_create(SD_TENSOR_U8, 3, shape, movie.last.data(), movie.last.size());
@@ -3422,22 +3598,27 @@ void generation()
 								return status == SD_STATUS_OK;
 							}
 							std::vector<const void*> chunks;
-							for (const auto& frame : movie.context) chunks.push_back(frame.data());
-							if (chunks.empty()) chunks.push_back(movie.last.data());
-							chunks.back() = movie.last.data();
+							for (const auto& frame : input.context) chunks.push_back(frame.data());
+							if (chunks.empty()) chunks.push_back(input.last.data());
+							if (!swap) chunks.back() = input.last.data();
 							// H3's temporal VAE accepts 5 + 17k frames at 24 fps.
 							int count = chunks.size() == 22 ? 22 : 5;
+							if (swap) {
+								while (count < (int)chunks.size()) count += 17;
+								chunks.resize(count, chunks.back());
+								input.tail.resize((size_t)count * video_output::rate / 24 * 2, 0.f);
+							}
 							if ((int)chunks.size() < count) chunks.insert(chunks.begin(), count-chunks.size(), chunks.front());
 							int64_t shape[] = {3, w2, h2, count};
 							auto clip = sd_tensor_create_from_chunks(SD_TENSOR_U8, 4, shape,
-								chunks.data()+chunks.size()-count, count, movie.last.size());
+								chunks.data()+chunks.size()-count, count, (size_t)w2*h2*3);
 							if (!clip) return false;
 							sd_video_t ref = {clip, 24};
 							sd_tensor_t* audio = nullptr;
 							int64_t audioShape[] = {2, count*video_output::rate/24};
 							size_t size = (size_t)audioShape[1]*2;
-							if (movie.tail.size() >= size) {
-								auto start = movie.tail.data()+movie.tail.size()-size;
+							if (input.tail.size() >= size) {
+								auto start = input.tail.data()+input.tail.size()-size;
 								if (std::any_of(start, start+size, [](float x){ return x != 0; })) {
 									audio = sd_tensor_create(SD_TENSOR_F32, 2, audioShape, start, size*sizeof(float));
 									if (!audio) { sd_tensor_free(clip); return false; }
@@ -3447,9 +3628,9 @@ void generation()
 							auto status = sd_opt_set_videos(vid_opt, "ref_videos", &ref, 1);
 							sd_tensor_free(clip);
 							if (audio) sd_tensor_free(audio);
-							movie.captureContext = false;
-							movie.context.clear();
-							movie.tail.clear();
+							input.captureContext = false;
+							input.context.clear();
+							input.tail.clear();
 							return status == SD_STATUS_OK;
 						};
 
@@ -3588,9 +3769,17 @@ void generation()
 					else if (use_omni)
 					{
 						sd_opt_set_string(img_opt, "sample.scheduler", "simple");
-						sd_opt_set_int(img_opt, "sample.steps", 8);
-						const sd_lora_t turbo = { false, 1.0f, u8_turbo_path };
-						img_status = sd_opt_set_loras(img_opt, "loras", &turbo, 1);
+						sd_opt_set_int(img_opt, "sample.steps", viggle ? 6 : 8);
+						if (viggle)
+						{
+							// Viggle v0.3 uses resolution-shifted nodes without terminal stretching.
+							const double tokens = (img_w / 16.0) * (img_h / 16.0);
+							const double shift = std::exp(0.5 + 0.4 * (tokens - 256) / (8192 - 256));
+							float sigmas[] = { 1, 0.9375f, 0.875f, 0.75f, 0.5f, 0.25f, 0 };
+							for (float& t : sigmas)
+								if (t > 0) t = (float)(shift / (shift + 1.0 / t - 1.0));
+							img_status = sd_opt_set_floats(img_opt, "sample.sigmas", sigmas, ARRAYSIZE(sigmas));
+						}
 					}
 					else if (active_image_model == IMAGE_MODEL::Z_IMAGE_TURBO)
 					{
@@ -3648,6 +3837,8 @@ void generation()
 
 					sd_result_t* img_result = nullptr;
 					set_progress(L"Generating image");
+					if (img_status == SD_STATUS_OK && !loras.empty())
+						img_status = sd_opt_set_loras(img_opt, "loras", loras.data(), loras.size());
 					if (img_status == SD_STATUS_OK)
 						img_status = sd_generate_image(sd_ctx, img_opt, &img_result);
 					sd_opt_free(img_opt);
@@ -3759,6 +3950,9 @@ void save_settings(HWND hWnd = nullptr)
 		write_dword(L"TextEncodeCPU", is_text_encode_cpu ? 1 : 0);
 		write_dword(L"UseCPU", is_cpu ? 1 : 0);
 		write_dword(L"VaeTiling", tiling_enabled ? 1 : 0);
+		write_dword(L"LoraGenerate", lora::generate);
+		write_dword(L"LoraEdit", lora::edit);
+		write_dword(L"LoraVideo", lora::video);
 		write_dword(L"Mode", (DWORD)mode);
 		write_dword(L"ImageModel", (DWORD)image_model);
 		write_dword(L"EditModel", (DWORD)edit_model);
@@ -4637,6 +4831,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				is_cpu = val != 0;
 			if (read_dword(L"VaeTiling", val))
 				tiling_enabled = val != 0;
+			read_dword(L"LoraGenerate", lora::generate);
+			read_dword(L"LoraEdit", lora::edit);
+			read_dword(L"LoraVideo", lora::video);
 			if (read_dword(L"Mode", val) && val <= (DWORD)MODE::VIDEO)
 				mode = (MODE)val;
 			if (read_dword(L"ImageModel", val) &&
@@ -5522,6 +5719,22 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				AppendMenu(hVideoModelMenu, MF_STRING | (video_model == VIDEO_MODEL::MINIMAX_H3 ? MF_CHECKED : 0), 1420, L"Minimax H3");
 				AppendMenu(hVideoModelMenu, MF_STRING | (video_model == VIDEO_MODEL::LTX_2_5 ? MF_CHECKED : 0), 1410, L"LTX 2.5");
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hVideoModelMenu, L"Video generation model...");
+				const DWORD available = lora::available(mode, lora::image_for_mode(), video_request_model());
+				DWORD& selected = lora::selection(mode);
+				if (available)
+				{
+					HMENU choices = CreatePopupMenu();
+					for (int i = 0; i < ARRAYSIZE(lora::presets); ++i)
+					{
+						const auto& preset = lora::presets[i];
+						if (!(available & preset.bit)) continue;
+						AppendMenu(choices, MF_STRING | (selected & preset.bit ? MF_CHECKED : 0),
+							lora::menu_base + i, preset.name);
+					}
+					AppendMenu(choices, MF_SEPARATOR, 0, nullptr);
+					AppendMenu(choices, MF_STRING | (selected & available ? 0 : MF_GRAYED), lora::clear, L"Disable all");
+					AppendMenu(hMenu, MF_POPUP, (UINT_PTR)choices, L"Lora...");
+				}
 
 				AppendMenu(hMenu, MF_SEPARATOR, 0, NULL);
 
@@ -5631,6 +5844,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				}
 				else if (selection >= preview_base && selection < preview_base + (int)ARRAYSIZE(preview_choices)) {
 					preview_interval = preview_choices[selection - preview_base].interval;
+				}
+				else if (selection == lora::clear) {
+					selected &= ~available;
+				}
+				else if (selection >= lora::menu_base && selection < lora::menu_base + (int)ARRAYSIZE(lora::presets)) {
+					selected ^= lora::presets[selection - lora::menu_base].bit & available;
 				}
 				else if (selection == 1200) {
 					image_model = IMAGE_MODEL::Z_IMAGE_TURBO;
