@@ -13,11 +13,12 @@ Made in C++ and WinAPI, no external dependencies.
     - Flux 2 Klein
     - Flux 3 Klein
     - Qwen Image 2.1
-    - ERNIE-Image Turbo
+    - MOSS Image
 - Image Editing: Edit the current image with a prompt and other reference images
     - Flux 2 Klein
     - Flux 3 Klein
     - Qwen Image 2.1
+    - MOSS Image
 - Ask: enter a text and the AI will answer, also supports reference images
     - Qwen 3 VL
     - Qwen 3.8

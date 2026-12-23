@@ -229,8 +229,8 @@ enum class IMAGE_MODEL
 	Z_IMAGE_TURBO = 0,
 	FLUX2_KLEIN_9B = 2,
 	QWEN_IMAGE_2_1 = 5,
-	ERNIE_IMAGE = 6,
 	FLUX3_KLEIN = 7,
+	MOSS_IMAGE = 8,
 };
 static IMAGE_MODEL image_model = IMAGE_MODEL::Z_IMAGE_TURBO;
 
@@ -239,6 +239,7 @@ enum class EDIT_MODEL
 	FLUX2_KLEIN_9B = 0,
 	QWEN_IMAGE_2_1 = 2,
 	FLUX3_KLEIN = 3,
+	MOSS_IMAGE = 4,
 };
 static EDIT_MODEL edit_model = EDIT_MODEL::FLUX2_KLEIN_9B;
 
@@ -1128,7 +1129,7 @@ namespace lora
 	constexpr DWORD Consistency = 1u << 4;
 	constexpr DWORD Angle = 1u << 5;
 	constexpr DWORD Face = 1u << 6;
-	constexpr DWORD Viggle = 1u << 7;
+	// Bit 7 retired (Viggle Turbo).
 	constexpr DWORD Exposure = 1u << 8;
 	constexpr DWORD Light = 1u << 9;
 	constexpr DWORD Character = 1u << 10;
@@ -1161,8 +1162,6 @@ namespace lora
 			L"sint-angle-flux-3-klein_klein-1-0.safetensors", 80381360ULL },
 		{ Face, L"Best Face Swap", 1.0f, L"Alissonerdx/BFS-Best-Face-Swap",
 			L"bfs_head_v1.1_qwen_2.1.safetensors", 260096144ULL },
-		{ Viggle, L"Viggle Turbo", 1.0f, L"Viggle/Qwen-Image-2.1-viggle-turbo",
-			L"Qwen-Image-2.1-viggle-turbo-v0.3-6step-lora-r128.safetensors", 679604800ULL },
 		{ Exposure, L"Natural Exposure", 1.0f, L"prithivMLmods/Qwen-Image-2.1-Natural-Exposure-LoRA",
 			L"Qwen-Image-2.1-Natural-Exposure-LoRA-4000.safetensors", 83943952ULL },
 		{ Light, L"LightX2V Turbo", 1.0f, L"lightx2v/Minimax-h3-Turbo",
@@ -1195,6 +1194,7 @@ namespace lora
 			case EDIT_MODEL::FLUX2_KLEIN_9B: return IMAGE_MODEL::FLUX2_KLEIN_9B;
 			case EDIT_MODEL::FLUX3_KLEIN: return IMAGE_MODEL::FLUX3_KLEIN;
 			case EDIT_MODEL::QWEN_IMAGE_2_1: return IMAGE_MODEL::QWEN_IMAGE_2_1;
+			case EDIT_MODEL::MOSS_IMAGE: return IMAGE_MODEL::MOSS_IMAGE;
 			}
 		}
 		return image_model;
@@ -1211,7 +1211,7 @@ namespace lora
 		case IMAGE_MODEL::Z_IMAGE_TURBO: return editing ? 0 : DeJPEG | PixelArt | Eyes | Realism;
 		case IMAGE_MODEL::FLUX2_KLEIN_9B: return editing ? Consistency : 0;
 		case IMAGE_MODEL::FLUX3_KLEIN: return editing ? Angle : 0;
-		case IMAGE_MODEL::QWEN_IMAGE_2_1: return editing ? Face | Exposure | Viggle : Viggle;
+		case IMAGE_MODEL::QWEN_IMAGE_2_1: return editing ? Face | Exposure : 0;
 		default: return 0;
 		}
 	}
@@ -2470,7 +2470,8 @@ void generation()
 
 		const bool use_omni = mode != MODE::VIDEO && active_image_model == IMAGE_MODEL::QWEN_IMAGE_2_1;
 		const bool use_flux3 = (mode == MODE::IMAGE_GENERATE || mode == MODE::IMAGE_EDIT) && active_image_model == IMAGE_MODEL::FLUX3_KLEIN;
-		std::string negative_prompt = (use_omni || use_flux3) ? "" : "ugly, deformed, bad anatomy, extra limbs, poorly drawn hands, missing fingers, blurry, low quality, worst quality, text, watermark, signature, jpeg artifacts";
+		const bool use_moss = (mode == MODE::IMAGE_GENERATE || mode == MODE::IMAGE_EDIT) && active_image_model == IMAGE_MODEL::MOSS_IMAGE;
+		std::string negative_prompt = (use_omni || use_flux3 || use_moss) ? "" : "ugly, deformed, bad anatomy, extra limbs, poorly drawn hands, missing fingers, blurry, low quality, worst quality, text, watermark, signature, jpeg artifacts";
 		wchar_t negative_prompt_path[MAX_PATH] = {};
 		_snwprintf(negative_prompt_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/negative_prompt.txt");
 		std::ifstream negative_prompt_file(negative_prompt_path, std::ios::binary);
@@ -3268,7 +3269,6 @@ void generation()
 			wchar_t audio_vae_path[MAX_PATH] = {};
 			wchar_t text_encoder_path[MAX_PATH] = {};
 			wchar_t diffusion_model_path[MAX_PATH] = {};
-			const bool viggle = (adapters & lora::Viggle) != 0;
 			std::deque<std::string> lora_paths;
 			std::vector<sd_lora_t> loras;
 			auto add_lora = [&](const wchar_t* repo, const wchar_t* file, UINT64 bytes, float strength, bool bundled = false) {
@@ -3291,6 +3291,7 @@ void generation()
 			};
 			wchar_t llm_vision_model_path[MAX_PATH] = {};
 			wchar_t embeddings_connectors_path[MAX_PATH] = {};
+			wchar_t tokenizer_path[MAX_PATH] = {};
 
 			if (mode == MODE::VIDEO)
 			{
@@ -3372,9 +3373,8 @@ void generation()
 				EnsureModelExists(L"https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors?download=true", vae_path, 675509688ULL);
 				EnsureModelExists(L"https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf?download=true", text_encoder_path, 5027784800ULL);
 				EnsureModelExists(L"https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized/resolve/main/qwen-image-2.1-step90000-Q4_K_M.gguf?download=true", diffusion_model_path, 4474346272ULL);
-				if (!viggle)
-					add_lora(L"chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1",
-						L"chatrlabs-omni-turbo-8step-fp32.safetensors", 671148320ULL, 1.0f, true);
+				add_lora(L"chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1",
+					L"chatrlabs-omni-turbo-8step-fp32.safetensors", 671148320ULL, 1.0f, true);
 
 				if (mode == MODE::IMAGE_EDIT)
 				{
@@ -3393,18 +3393,30 @@ void generation()
 				EnsureModelExists(L"https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf?download=true", text_encoder_path);
 				EnsureModelExists(L"https://huggingface.co/leejet/Z-Image-Turbo-GGUF/resolve/main/z_image_turbo-Q4_K.gguf?download=true", diffusion_model_path);
 			}
-			else if (active_image_model == IMAGE_MODEL::ERNIE_IMAGE)
+			else if (use_moss)
 			{
-				// Ernie-image
+				// MOSS-Image (SFT Q4_K_M DiT + Heretic abliterated Qwen3.5-9B text encoder + FLUX.2 VAE)
 				_snwprintf(vae_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/flux2-vae.safetensors");
-				_snwprintf(text_encoder_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf");
-				_snwprintf(llm_vision_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/mmproj-BF16-ministral.gguf");
-				_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/ernie-image-turbo-Q4_K_M.gguf");
+				_snwprintf(text_encoder_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/MOSS-Image-Text-Encoder-Heretic.Q4_K_M.gguf");
+				_snwprintf(tokenizer_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/tokenizer_qwen3.5.json");
+				_snwprintf(diffusion_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/MOSS-Image-SFT-Q4_K_M.gguf");
 
-				EnsureModelExists(L"https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors?download=true", vae_path);
-				EnsureModelExists(L"https://huggingface.co/unsloth/Ministral-3-3B-Instruct-2512-GGUF/resolve/main/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf?download=true", text_encoder_path);
-				EnsureModelExists(L"https://huggingface.co/unsloth/Ministral-3-3B-Instruct-2512-GGUF/resolve/main/mmproj-BF16.gguf?download=true", llm_vision_model_path);
-				EnsureModelExists(L"https://huggingface.co/unsloth/ERNIE-Image-Turbo-GGUF/resolve/main/ernie-image-turbo-Q4_K_M.gguf?download=true", diffusion_model_path);
+				EnsureModelExists(L"https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors?download=true", vae_path, 336213556ULL);
+				EnsureModelExists(L"https://huggingface.co/mradermacher/MOSS-Image-Text-Encoder-Heretic-GGUF/resolve/main/MOSS-Image-Text-Encoder-Heretic.Q4_K_M.gguf?download=true", text_encoder_path, 5780091296ULL);
+				EnsureModelExists(L"https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base/resolve/main/tokenizer/tokenizer.json?download=true", tokenizer_path, 19989325ULL);
+				EnsureModelExists(L"https://huggingface.co/unsloth/MOSS-Image-SFT-GGUF/resolve/main/MOSS-Image-SFT-Q4_K_M.gguf?download=true", diffusion_model_path, 3199422624ULL);
+				if (mode == MODE::IMAGE_EDIT)
+				{
+					_snwprintf(llm_vision_model_path, MAX_PATH, L"%s%s", originalWorkingDir, L"/models/MOSS-Image-Text-Encoder-Heretic.mmproj-f16.gguf");
+					EnsureModelExists(L"https://huggingface.co/mradermacher/MOSS-Image-Text-Encoder-Heretic-GGUF/resolve/main/MOSS-Image-Text-Encoder-Heretic.mmproj-f16.gguf?download=true", llm_vision_model_path, 918165920ULL);
+					add_lora(L"akhaliq/MOSS-Image-Edit-HQ",
+						L"armV5-moss-edit-lora.safetensors", 495529280ULL, 1.0f, true);
+				}
+				else
+				{
+					add_lora(L"akhaliq/MOSS-Image-SFT-4-steps",
+						L"moss_image_sft_4step_v2.0.safetensors", 1189176752ULL, 1.0f, true);
+				}
 			}
 
 			char u8_vae_path[MAX_PATH] = {};
@@ -3413,6 +3425,7 @@ void generation()
 			char u8_diffusion_model_path[MAX_PATH] = {};
 			char u8_llm_vision_model_path[MAX_PATH] = {};
 			char u8_embeddings_connectors_path[MAX_PATH] = {};
+			char u8_tokenizer_path[MAX_PATH] = {};
 
 			WideCharToMultiByte(CP_UTF8, 0, vae_path, -1, u8_vae_path, MAX_PATH, nullptr, nullptr);
 			WideCharToMultiByte(CP_UTF8, 0, audio_vae_path, -1, u8_audio_vae_path, MAX_PATH, nullptr, nullptr);
@@ -3420,6 +3433,7 @@ void generation()
 			WideCharToMultiByte(CP_UTF8, 0, diffusion_model_path, -1, u8_diffusion_model_path, MAX_PATH, nullptr, nullptr);
 			WideCharToMultiByte(CP_UTF8, 0, llm_vision_model_path, -1, u8_llm_vision_model_path, MAX_PATH, nullptr, nullptr);
 			WideCharToMultiByte(CP_UTF8, 0, embeddings_connectors_path, -1, u8_embeddings_connectors_path, MAX_PATH, nullptr, nullptr);
+			WideCharToMultiByte(CP_UTF8, 0, tokenizer_path, -1, u8_tokenizer_path, MAX_PATH, nullptr, nullptr);
 
 			for (const auto& preset : lora::presets)
 			{
@@ -3437,6 +3451,7 @@ void generation()
 			if (u8_diffusion_model_path[0]) sd_opt_set_string(ctx_opt, "diffusion_model_path", u8_diffusion_model_path);
 			if (u8_llm_vision_model_path[0]) sd_opt_set_string(ctx_opt, "llm_vision_path", u8_llm_vision_model_path);
 			if (u8_embeddings_connectors_path[0]) sd_opt_set_string(ctx_opt, "embeddings_connectors_path", u8_embeddings_connectors_path);
+			if (u8_tokenizer_path[0]) sd_opt_set_string(ctx_opt, "tokenizer", u8_tokenizer_path);
 			sd_opt_set_string(ctx_opt, "wtype", "auto");
 			sd_opt_set_int(ctx_opt, "n_threads", -1);
 			sd_opt_set_string(ctx_opt, "rng_type", "std_default");
@@ -3769,25 +3784,25 @@ void generation()
 					else if (use_omni)
 					{
 						sd_opt_set_string(img_opt, "sample.scheduler", "simple");
-						sd_opt_set_int(img_opt, "sample.steps", viggle ? 6 : 8);
-						if (viggle)
-						{
-							// Viggle v0.3 uses resolution-shifted nodes without terminal stretching.
-							const double tokens = (img_w / 16.0) * (img_h / 16.0);
-							const double shift = std::exp(0.5 + 0.4 * (tokens - 256) / (8192 - 256));
-							float sigmas[] = { 1, 0.9375f, 0.875f, 0.75f, 0.5f, 0.25f, 0 };
-							for (float& t : sigmas)
-								if (t > 0) t = (float)(shift / (shift + 1.0 / t - 1.0));
-							img_status = sd_opt_set_floats(img_opt, "sample.sigmas", sigmas, ARRAYSIZE(sigmas));
-						}
+						sd_opt_set_int(img_opt, "sample.steps", 8);
 					}
 					else if (active_image_model == IMAGE_MODEL::Z_IMAGE_TURBO)
 					{
 						sd_opt_set_int(img_opt, "sample.steps", 9);
 					}
-					else if (active_image_model == IMAGE_MODEL::ERNIE_IMAGE)
+					else if (use_moss)
 					{
-						sd_opt_set_int(img_opt, "sample.steps", 8);
+						if (mode == MODE::IMAGE_EDIT)
+						{
+							sd_opt_set_string(img_opt, "sample.scheduler", "discrete");
+							sd_opt_set_float(img_opt, "sample.guidance.txt_cfg", 3.0);
+							sd_opt_set_int(img_opt, "sample.steps", 20);
+						}
+						else
+						{
+							sd_opt_set_string(img_opt, "sample.scheduler", "simple");
+							sd_opt_set_int(img_opt, "sample.steps", 4);
+						}
 					}
 
 					std::vector<RefImageRGB> sd_reference_images;
@@ -4838,12 +4853,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				mode = (MODE)val;
 			if (read_dword(L"ImageModel", val) &&
 				(val == (DWORD)IMAGE_MODEL::Z_IMAGE_TURBO || val == (DWORD)IMAGE_MODEL::FLUX2_KLEIN_9B ||
-				 val == (DWORD)IMAGE_MODEL::QWEN_IMAGE_2_1 || val == (DWORD)IMAGE_MODEL::ERNIE_IMAGE ||
-				 val == (DWORD)IMAGE_MODEL::FLUX3_KLEIN))
+				 val == (DWORD)IMAGE_MODEL::QWEN_IMAGE_2_1 || val == (DWORD)IMAGE_MODEL::FLUX3_KLEIN ||
+				 val == (DWORD)IMAGE_MODEL::MOSS_IMAGE))
 				image_model = (IMAGE_MODEL)val;
 			if (read_dword(L"EditModel", val) &&
 				(val == (DWORD)EDIT_MODEL::FLUX2_KLEIN_9B || val == (DWORD)EDIT_MODEL::QWEN_IMAGE_2_1 ||
-				 val == (DWORD)EDIT_MODEL::FLUX3_KLEIN))
+				 val == (DWORD)EDIT_MODEL::FLUX3_KLEIN || val == (DWORD)EDIT_MODEL::MOSS_IMAGE))
 				edit_model = (EDIT_MODEL)val;
 			if (read_dword(L"TextModel", val) && val >= (DWORD)TEXT_MODEL::QWEN_3_8 && val <= (DWORD)TEXT_MODEL::QWEN_3_VL)
 				text_model = (TEXT_MODEL)val;
@@ -5700,13 +5715,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::FLUX2_KLEIN_9B ? MF_CHECKED : 0), 1210, L"Flux 2 Klein");
 				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::FLUX3_KLEIN ? MF_CHECKED : 0), 1212, L"Flux 3 Klein");
 				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::QWEN_IMAGE_2_1 ? MF_CHECKED : 0), 1230, L"Qwen Image 2.1");
-				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::ERNIE_IMAGE ? MF_CHECKED : 0), 1240, L"Ernie image");
+				AppendMenu(hImageModelMenu, MF_STRING | (image_model == IMAGE_MODEL::MOSS_IMAGE ? MF_CHECKED : 0), 1250, L"MOSS Image");
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hImageModelMenu, L"Image generation model...");
 
 				HMENU hEditModelMenu = CreatePopupMenu();
 				AppendMenu(hEditModelMenu, MF_STRING | (edit_model == EDIT_MODEL::FLUX2_KLEIN_9B ? MF_CHECKED : 0), 1500, L"Flux 2 Klein");
 				AppendMenu(hEditModelMenu, MF_STRING | (edit_model == EDIT_MODEL::FLUX3_KLEIN ? MF_CHECKED : 0), 1502, L"Flux 3 Klein");
 				AppendMenu(hEditModelMenu, MF_STRING | (edit_model == EDIT_MODEL::QWEN_IMAGE_2_1 ? MF_CHECKED : 0), 1510, L"Qwen Image 2.1");
+				AppendMenu(hEditModelMenu, MF_STRING | (edit_model == EDIT_MODEL::MOSS_IMAGE ? MF_CHECKED : 0), 1520, L"MOSS Image");
 				AppendMenu(hMenu, MF_POPUP | MF_STRING, (UINT_PTR)hEditModelMenu, L"Image edit model...");
 
 				HMENU hTextModelMenu = CreatePopupMenu();
@@ -5863,8 +5879,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				else if (selection == 1230) {
 					image_model = IMAGE_MODEL::QWEN_IMAGE_2_1;
 				}
-				else if (selection == 1240) {
-					image_model = IMAGE_MODEL::ERNIE_IMAGE;
+				else if (selection == 1250) {
+					image_model = IMAGE_MODEL::MOSS_IMAGE;
 				}
 				else if (selection == 1300) {
 					text_model = TEXT_MODEL::QWEN_3_VL;
@@ -5889,6 +5905,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				}
 				else if (selection == 1510) {
 					edit_model = EDIT_MODEL::QWEN_IMAGE_2_1;
+				}
+				else if (selection == 1520) {
+					edit_model = EDIT_MODEL::MOSS_IMAGE;
 				}
 				else if (selection == 8000) // about
 				{
